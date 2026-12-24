@@ -1,0 +1,106 @@
+# Room view
+
+Upload one video of a room. Get a link where anyone can look around the room in 3D, see its real size in feet, and check if their furniture fits.
+
+It is built for someone in Delhi choosing a room in Bangalore: they should be able to rule a room in or out from their phone, and travel once, only to confirm.
+
+## Run it
+
+You need Python 3.10, 3.11 or 3.12 and about 5 GB of free disk. No graphics card is needed.
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows. On Mac or Linux: source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+**Add your Claude API key.** Copy `.env.example` to `.env` and put the key after `ANTHROPIC_API_KEY=`:
+
+```
+ANTHROPIC_API_KEY=your-key-here
+```
+
+Start it and open http://localhost:8000:
+
+```bash
+python -m roomview serve
+```
+
+The first room also downloads two open models (1.9 GB, once). After that, a 90-second phone video took about 6 minutes, plus Claude's time, on a 6-core laptop with no graphics card.
+
+To open the page on a phone on the same Wi-Fi, start it with `--host 0.0.0.0` and visit `http://<your computer's IP>:8000`. Anyone on that network can then open it, so do this only on a network you trust.
+
+Without the web page:
+
+```bash
+python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
+```
+
+### Good to know
+
+- Without a key it still works, but nothing corrects the scale, so sizes are rougher. The page says so.
+- The key's organisation must allow 30-day data retention, which Claude Opus 5.6 needs. If it does not, set `ROOMVIEW_CLAUDE_MODEL=claude-opus-5-5` in `.env`.
+- What leaves your machine: up to 32 still frames, sent to the Claude API. The video itself does not, and the server deletes both once the room is built.
+- The result is one HTML file of a few MB with everything inside. It opens offline and can be sent on WhatsApp.
+
+## How to film
+
+30 to 60 seconds, phone sideways or upright, normal 1x lens, lights on. Start at the door, walk in slowly and go around the room. Show every corner, the floor and the ceiling. If you can, measure one wall with a tape and type it in: that fixes the scale of everything else.
+
+## What the renter gets
+
+- **Look around**: swipe like a panorama, tap a white ring to walk there.
+- **Whole room** and **Floor plan**: the layout at a glance, with every wall in feet.
+- **Will it fit?**: drop in a bed, table, wardrobe or their own size. It turns red when it does not fit, and says "too close to be sure" when the gap is smaller than our own error.
+- **Measure**: tap any two points.
+- **Person**: a 5'6" figure, because "9 ft wide" means little to most people.
+- **Details**: how accurate the sizes are, how we know, which parts were never filmed, and what to check on the visit.
+
+Parts of the room the video never showed are drawn with stripes. They are not made up.
+
+## How it works
+
+```
+video ─► sharpest frames ─► camera positions + depth ─► walls, floor, ceiling
+                           (Depth Anything 3, corrected)     (geometry)
+                                                                │
+      3D room in one HTML file ◄─ textured mesh ◄─ Claude fixes scale and walls,
+                                                    names things, writes the notes
+```
+
+The split that matters: **geometry measures, Claude judges.** Claude never estimates a length. It looks for things whose real size is known (floor tiles, doors, a mattress), points at their ends, and a tool compares the known size with the 3D model. It can also overrule a wall, for example when a mirror created a fake room behind it.
+
+| File | What it does |
+|---|---|
+| `roomview/frames.py` | picks sharp frames spread over the walk |
+| `roomview/reconstruct.py` | camera positions, depth and a first guess of metres |
+| `roomview/refine.py` | corrects camera positions and zoom so all frames agree |
+| `roomview/layout.py` | finds the six planes of the room |
+| `roomview/tools.py` | the measuring tools, and how several rulers are combined |
+| `roomview/agent.py` | the Claude agent that uses those tools |
+| `roomview/mesh.py`, `glb.py` | the textured 3D room |
+| `web/viewer.*` | what the renter sees |
+| `roomview/server.py`, `web/index.html` | upload page |
+
+Why it is built this way, and what else was considered: [DECISIONS.md](DECISIONS.md).
+
+## How accurate it is
+
+- **A real bedroom, filmed on a phone:** without a tape, width and height came within 1% and length within 4%. The first try was 5 to 9% too big, and the method was corrected after seeing the tape, so a second room still has to confirm this.
+- **Six laser-scanned test rooms:** proportions within 1% in four, within 3% in the other two.
+- **Not done yet:** a run of the Claude agent with a real API key. In the tests above the known-size objects were picked outside the app, with the same tools the agent gets.
+
+All numbers, and what went wrong on the way: [eval/RESULTS.md](eval/RESULTS.md).
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+They use a made-up room of exactly known size and a local stand-in for the Claude API, so they need no key and no downloads.
+
+## Licences
+
+`roomview/vendor/depth_anything_3` is part of [Depth Anything 3](https://github.com/ByteDance-Seed/Depth-Anything-3) (Apache 2.0). The two model weights used, DA3-BASE and DA3METRIC-LARGE, are also Apache 2.0. Its larger models are non-commercial, so they are not used. `web/three.min.js` is three.js (MIT).

@@ -1,0 +1,17 @@
+# Python 3.10 to 3.12. Versions are the ones this was tested with.
+torch==2.14.1
+numpy==1.26.4
+opencv-python-headless==4.11.0.86
+scipy==1.15.3
+scikit-image==0.25.2
+fast-simplification==0.2.0
+safetensors==0.8.0
+huggingface-hub==2.8.0
+einops==0.8.2
+omegaconf==2.4.0
+addict==2.4.0
+fastapi==0.162.5
+uvicorn==0.54.0
+python-multipart==0.0.32
+python-dotenv==1.2.4
+anthropic==2.25.0

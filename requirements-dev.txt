@@ -1,0 +1,5 @@
+# Tests and the accuracy check
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
+trimesh==5.2.6
