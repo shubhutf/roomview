@@ -50,15 +50,19 @@ It worked on clean test videos and fell apart on the first real phone video: thr
 
 **Result:** mismatch between frames went from 44 pixels to 1 on the phone video. The cost is about a minute more, and one test room got slightly worse (shape error from under 1% to 2%).
 
-## 8. Claude through the Messages API, on our own server
+## 8. Ceiling fans get their own treatment
+
+Averaging all frames makes walls smooth, but it tore the fan in a real bedroom to pieces: its blades are thinner than the 3 cm grid. Nearly every Indian room has a fan, so it is now taken from the one frame that saw it best and laid level, as fans are. Other thin things, such as table legs, could be handled the same way, but that is not proven yet, so they are left as they were.
+
+## 9. Claude through the Messages API, on our own server
 
 Anthropic can also host the agent (Managed Agents). Here all the tools work on data that is already in memory on this machine, and it should run by pasting one key, so the loop runs locally.
 
-## 9. One HTML file as the result
+## 10. One HTML file as the result
 
 Not an app and not an account. A link or a file that opens in any phone browser, works offline and can be forwarded on WhatsApp, which is how rooms are already shared.
 
-## 10. Do not make things up
+## 11. Do not make things up
 
 Parts that were not filmed are striped, not filled in. A bed that fits by less than our own error says "too close to be sure". A renter who travels because of a wrong number will not trust the next listing.
 

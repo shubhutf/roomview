@@ -45,7 +45,7 @@ python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
 
 ## How to film
 
-30 to 60 seconds, phone sideways or upright, normal 1x lens, lights on. Start at the door, walk in slowly and go around the room. Show every corner, the floor and the ceiling. If you can, measure one wall with a tape and type it in: that fixes the scale of everything else.
+30 to 60 seconds, phone sideways or upright, normal 1x lens, lights on. Start at the door, walk in slowly and go around the room. Show every corner, the floor and the ceiling, and get the whole window, AC and fan in one view each: something cut in two by the picture edge has to be joined from two frames, and that seam shows. If you can, measure one wall with a tape and type it in: that fixes the scale of everything else.
 
 ## What the renter gets
 

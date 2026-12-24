@@ -2,9 +2,12 @@
 
 0. Each frame's depth is slightly wavy. Where it shows a wall, floor or ceiling, put it exactly
    on that plane; ignore pixels on the outline of objects, where depth is a blur of both sides.
+   Ceiling fans are set aside.
 1. Fuse all depth maps into a signed-distance grid and take its surface (averages out noise).
 2. Snap everything within a few cm of a wall/floor/ceiling onto that plane, so walls are flat,
    and drop what lies outside the room.
+   Then add the ceiling fans, each from the one frame that saw it best: averaging frames on
+   a 3 cm grid tears thin blades to pieces.
 3. Put a flat backing behind each surface, so windows, doorways and glass show the video
    instead of a hole.
 4. Give every triangle the video frame that saw it best, so it keeps photo sharpness.
@@ -13,6 +16,7 @@ from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 from skimage.measure import marching_cubes
 
 from .layout import SIDES, Layout, surface
@@ -59,7 +63,99 @@ def _project(P, c2r, K, depth):
     return u, v, z, d, ok
 
 
-def _flatten(rec, lay, reach=0.16):
+def _narrow(depth, f, width=0.3, step=0.15):
+    """Pixels of things narrower than `width` metres with empty space behind them."""
+    size = int(np.clip(width * f / np.median(depth), 9, 81)) | 1
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    e = 4                                                 # depth is unreliable at the picture edge
+    d = np.pad(depth[e:-e, e:-e], e, mode="edge").astype(np.float32)
+    gap = cv2.morphologyEx(d, cv2.MORPH_CLOSE, disc, borderType=cv2.BORDER_REPLICATE) - d
+    m = (gap > 0.4 * step).astype(np.uint8)
+    box = np.ones((3, 3), np.uint8)
+    jump = cv2.dilate(d, box) - cv2.erode(d, box) > 0.03 * d
+    n, comp, stats, _ = cv2.connectedComponentsWithStats(m)
+    rim = (m > 0) & (cv2.erode(m, box, borderType=cv2.BORDER_REPLICATE) == 0)
+    frame = np.ones(d.shape, bool)
+    frame[1:-1, 1:-1] = False
+    out = np.zeros(d.shape, bool)
+    for k in range(1, n):
+        if stats[k, cv2.CC_STAT_AREA] < 100:
+            continue
+        here = comp == k
+        edge = rim & here
+        # The corner of a wardrobe is also nearer than its surroundings, but has no gap all
+        # around it. Something cut off by the picture edge may just as well be wide.
+        if (gap[here].max() > step and jump[edge].mean() > 0.7
+                and (frame & here).sum() < 0.25 * edge.sum()):
+            out |= here
+    return out
+
+
+def _fans(depth, K, c2r, height):
+    """Ceiling fans: for each frame that shows one, its pixels and their place in the room.
+
+    A fan is level, but the depth in one photo often tilts it. So its points are moved along
+    their lines of sight onto one horizontal plane, shared by all frames that show the fan."""
+    parts = []
+    for i in range(len(c2r)):
+        n, comp = cv2.connectedComponents(_narrow(depth[i], K[i][0, 0]).astype(np.uint8))
+        for k in range(1, n):
+            v, u = np.nonzero(comp == k)
+            z = depth[i][v, u]
+            C = np.stack([(u + 0.5 - K[i][0, 2]) / K[i][0, 0] * z,
+                          (v + 0.5 - K[i][1, 2]) / K[i][1, 1] * z, z], 1)
+            P = C @ c2r[i][:3, :3].T + c2r[i][:3, 3]
+            ray = P - c2r[i][:3, 3]
+            steep = (ray[:, 1] > 0.15 * np.linalg.norm(ray, axis=1)).all()
+            lo, hi = np.percentile(P, [3, 97], axis=0)
+            if steep and lo[1] > 0.55 * height:                      # seen from below, up high
+                wide = max(hi[0] - lo[0], hi[2] - lo[2])
+                parts.append(dict(i=i, v=v, u=u, P=P, ray=ray, eye=c2r[i][:3, 3],
+                                  mid=np.median(P, axis=0), wide=wide,
+                                  whole=wide > 0.7 and wide > 1.5 * (hi[1] - lo[1])))
+    fans = []
+    for p in sorted(parts, key=lambda p: -p["wide"]):
+        near = [f for f in fans if np.hypot(*(f[0]["mid"] - p["mid"])[[0, 2]]) < 0.8]
+        if near:
+            near[0].append(p)                                       # maybe just a blade tip
+        elif p["whole"]:
+            fans.append([p])
+    for fan in fans:
+        y = np.median(np.concatenate([p["P"][:, 1] for p in fan if p["whole"]]))
+        for p in fan:
+            p["P"] = p["eye"] + p["ray"] * ((y - p["eye"][1]) / p["ray"][:, 1])[:, None]
+    return [p for fan in fans for p in fan]
+
+
+def _sheets(parts, shape, min_px=100):
+    """Triangles straight from the pixels of the frame that saw most of a fan; other frames
+    only add what that one missed."""
+    V, F, L, n = [np.zeros((0, 3))], [np.zeros((0, 3), int)], [np.zeros(0, int)], 0
+    left = [np.ones(len(p["P"]), bool) for p in parts]
+    while parts:
+        k = int(np.argmax([m.sum() for m in left]))
+        if left[k].sum() < min_px:
+            break
+        p, m = parts[k], left[k].copy()
+        P = p["P"][m]
+        idx = np.full(shape, -1)
+        idx[p["v"][m], p["u"][m]] = np.arange(len(P))
+        a, b, c, d = idx[:-1, :-1], idx[1:, :-1], idx[1:, 1:], idx[:-1, 1:]
+        f = np.concatenate([np.stack(t, -1).reshape(-1, 3) for t in ((a, b, c), (a, c, d))])
+        f = f[(f >= 0).all(1)]
+        V.append(P)
+        F.append(f + n)
+        L.append(np.full(len(f), p["i"]))
+        n += len(P)
+        tree = cKDTree(P)
+        for j, q in enumerate(parts):
+            if left[j].any():
+                left[j][left[j]] = tree.query(q["P"][left[j]])[0] > 0.012
+        left[k][:] = False
+    return np.concatenate(V), np.concatenate(F), np.concatenate(L)
+
+
+def _flatten(rec, lay, narrow, reach=0.16):
     """Depth with walls made flat (for painting), and the same without object outlines
     (for building the surface; 0 = ignore)."""
     painted, solid = rec.depth.copy(), rec.depth.copy()
@@ -72,7 +168,7 @@ def _flatten(rec, lay, reach=0.16):
             at = lay.offset(side)
             off = np.abs(P[..., axis] - at)
             run = P[..., axis] - eye[axis]
-            m = (off < gap) & (N[..., axis] * sign > 0.85) & (np.abs(run) > 0.1)
+            m = (off < gap) & (N[..., axis] * sign > 0.85) & (np.abs(run) > 0.1) & ~narrow[i]
             painted[i][m] = d[m] * ((at - eye[axis]) / run[m])
             gap[m] = off[m]
         box = np.ones((3, 3), np.uint8)
@@ -267,7 +363,16 @@ def build_mesh(rec: Reconstruction, lay: Layout, sharpness=None,
     w, height, d = lay.size
     half = (w / 2, d / 2)
     progress("Building the 3D surface", 0.1)
-    flat, solid = _flatten(rec, lay)
+    fans = _fans(rec.depth, rec.K, c2r, height)
+    narrow = np.zeros(rec.depth.shape, bool)
+    for p in fans:
+        narrow[p["i"], p["v"], p["u"]] = True
+    flat, solid = _flatten(rec, lay, narrow)
+    # Neither shape nor paint of anything else may come from a fan or its blurred outline.
+    grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    for i, m in enumerate(narrow):
+        m = cv2.dilate(m.astype(np.uint8), grow) > 0
+        flat[i][m] = solid[i][m] = 0
     rec = replace(rec, depth=flat)
     verts, faces = _tidy(*_surface(*_fuse(replace(rec, depth=solid), c2r, half, height)))
     verts = _snap(verts, half, height)
@@ -287,9 +392,10 @@ def build_mesh(rec: Reconstruction, lay: Layout, sharpness=None,
     back_v, back_f = _backing(half, height)
     back_l, _ = _label_faces(back_v, back_f, rec, c2r, sharp, see_through=True)
     keep = back_l >= 0                                   # the rest was never filmed
-    faces = np.concatenate([faces, back_f[keep] + len(verts)])
-    label = np.concatenate([label, back_l[keep]])
-    verts = np.concatenate([verts, back_v])
+    thin_v, thin_f, thin_l = _sheets(fans, rec.depth.shape[1:])
+    faces = np.concatenate([faces, back_f[keep] + len(verts), thin_f + len(verts) + len(back_v)])
+    label = np.concatenate([label, back_l[keep], thin_l])
+    verts = np.concatenate([verts, back_v, thin_v])
     textures = _even_exposure(verts, rec, c2r, rec.images)
     uv = np.zeros((len(faces), 3, 2))
     for i in range(M):
