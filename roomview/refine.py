@@ -5,6 +5,13 @@ enough to draw the same wall three times. Here the same details (a corner of a p
 carving on a door) are found in many frames, and the cameras are moved until every detail
 lands on one spot in 3D. Each frame's depth may also stretch slightly.
 
+Some things look the same from two sides: a fan with three blades, a ceiling with the same
+border all around. So frames that follow each other are lined up first, and frames further apart
+may only be matched where that path says they can be.
+
+From different corners of the room the same ceiling border looks too different to recognise. So
+once the walls are roughly known, every photo is laid flat on them and matched again there.
+
 Blank walls have no details to match, so a second pass lines up the flat surfaces: a frame
 that shows a wall a little behind where most frames put it is moved onto it.
 
@@ -17,13 +24,15 @@ import cv2
 import numpy as np
 import torch
 
-from .layout import SIDES, find_layout, surface
+from .layout import RECESS, SIDES, find_layout, surface
+from .settle import COARSE, PER_PAIR, _ceiling_edges, _grid, _lay_flat, _nearby, _slide
 
 LONG = 960                 # size used for finding details
-PER_PAIR = 60
+ROWS = ("i", "j", "ri", "rj", "di", "dj", "f")    # what is known about each match
+NEXT = 3                   # frames this close in the video count as following each other
 
 
-def refine(rec, progress=lambda msg, frac: None):
+def refine(rec, progress=lambda msg, frac: None, follow=None):
     """Returns a corrected Reconstruction, each frame's depth stretch (log), and a report."""
     f0 = float(np.sqrt(np.median(rec.K[:, 0, 0]) * np.median(rec.K[:, 1, 1])))
     # Depth maps are shrunk by slightly different amounts across and up; square pixels hold
@@ -34,24 +43,219 @@ def refine(rec, progress=lambda msg, frac: None):
     images, depth, conf, K, c2w = rec.images, rec.depth, rec.conf, rec.K, rec.c2w
     n = len(images)
     progress("Lining up the frames", 0.0)
-    feats = [_features(im) for im in images]
-    obs = _matches(feats, depth, conf, K, c2w, progress)
+    alike = _Alike([_features(im) for im in images])
+    near = _matches(alike, depth, conf, K, c2w, lambda m, f: progress(m, 0.2 * f), within=NEXT,
+                    follow=follow)
+    start = None
+    if len(near["i"]) >= 20 * n:
+        c2w, _, _, start, _ = _solve(near, c2w, n)
+    obs = _matches(alike, depth, conf, K, c2w, lambda m, f: progress(m, 0.2 + 0.8 * f),
+                   follow=follow)
     report = {"matches": len(obs["i"]), "pairs": obs["pairs"], "zoom_before": f0, "zoom": f0}
     if len(obs["i"]) < 20 * n:                           # too little detail to improve on
         return rec, np.zeros(n), report
+
+    def placed():
+        return replace(rec, depth=depth * np.exp(total)[:, None, None], c2w=pose,
+                       K=_square(K, f0 * np.exp(g), squash))
+
     pose, total, g, before, after = _solve(obs, c2w, n)
-    out = replace(rec, depth=depth * np.exp(total)[:, None, None], c2w=pose, K=_square(K, f0 * np.exp(g), squash))
+    out = placed()
+    depth0, base, report["placed_again"], slid = rec.depth, np.zeros(n), 0, set()
+    for look in (_find_lost, _slide_home):
+        found = look(out, alike, _groups(obs, out, n))
+        if not found:
+            continue
+        report["placed_again"] += len(found)             # start over from the better guess
+        slid = set(found) if look is _slide_home else slid
+        base, f0, c2w = base + total, f0 * float(np.exp(g)), out.c2w.copy()
+        for i, (T, stretch) in found.items():
+            c2w[i] = T
+            base[i] += stretch
+        rec = replace(out, depth=depth0 * np.exp(base)[:, None, None], c2w=c2w)
+        depth, K = rec.depth, rec.K
+        obs = _matches(alike, depth, conf, K, c2w, lambda m, f: progress(m, 1.0), follow=follow)
+        pose, total, g, _, after = _solve(obs, c2w, n)
+        out = placed()
+    extra = _overlaid(out, rec)
+    report["flat_pairs"] = extra["pairs"]
+    if extra["pairs"]:
+        obs = {k: np.concatenate([v, extra[k]]) for k, v in obs.items() if k != "pairs"}
+        pose, more, dg, _, after = _solve(_moved(obs, total, g), out.c2w, n)
+        total, g = total + more, g + dg
+        out = placed()
     for reach in (0.35, 0.2, 0.1):
-        flat = _flats(out, reach)
+        flat = _flats(out, reach, slid)
         if flat is None:
             break
-        zoom = np.array([np.exp(-g), np.exp(-g), 1])
-        now = dict(obs, ri=obs["ri"] * zoom, rj=obs["rj"] * zoom, f=obs["f"] * np.exp(g), di=obs["di"] * np.exp(total[obs["i"]]), dj=obs["dj"] * np.exp(total[obs["j"]]))
-        pose, more, dg, _, after = _solve(now, out.c2w, n, (40 * reach, 4., 4.), flat)
+        pose, more, dg, _, after = _solve(_moved(obs, total, g), out.c2w, n,
+                                          (40 * reach, 4., 4.), flat)
         total, g = total + more, g + dg
-        out = replace(rec, depth=depth * np.exp(total)[:, None, None], c2w=pose, K=_square(K, f0 * np.exp(g), squash))
-    report.update(zoom=f0 * float(np.exp(g)), before_px=before, after_px=after, max_stretch=float(np.abs(total).max()))
-    return out, total, report
+        out = placed()
+    report.update(zoom=f0 * float(np.exp(g)), before_px=before if start is None else start,
+                  after_px=after, max_stretch=float(np.abs(total).max()))
+    return out, base + total, report
+
+
+def _groups(obs, now, n, near_px=8):
+    """Which frames hang together: frames tied by matches that fit share a group number."""
+    i, j = obs["i"].astype(int), obs["j"].astype(int)
+    R, t = now.c2w[:, :3, :3], now.c2w[:, :3, 3]
+    X = np.einsum("nab,nb->na", R[i], obs["ri"] * obs["di"][:, None]) + t[i]
+    Y = np.einsum("nba,nb->na", R[j], X - t[j])
+    off = np.linalg.norm(Y[:, :2] / np.maximum(Y[:, 2:], 0.05) - obs["rj"][:, :2], axis=1)
+    group = np.arange(n)
+    for a, b in {*zip(i.tolist(), j.tolist())}:
+        m = (i == a) & (j == b)
+        if m.sum() >= 12 and np.median(off[m]) * obs["f"][m][0] < near_px:
+            group[group == group[b]] = group[a]
+    return group
+
+
+def _find_lost(now, alike, group, least=25):
+    """Places frames again that nothing ties to the rest.
+
+    Close up, a plain ceiling tells the network little: it can put such a photo a metre away and
+    turned by 70 degrees, too far off for the matching above, which only looks near the first
+    guess. Here a loose frame may land anywhere, as long as most of the details it shares with
+    a frame of a bigger group agree on the spot. Those details' 3D points come from the other
+    frame, so the loose frame's own depth does not matter; it is stretched to fit afterwards.
+    Returns {frame: (camera pose, depth stretch as a log)}."""
+    feats = alike.feats
+    n, found, tried = len(feats), {}, {}
+    c2w, group, stretch = now.c2w.copy(), group.copy(), np.zeros(len(feats))
+    lifted = [_lift(uv, now.depth[i], now.conf[i], now.K[i]) for i, (uv, _) in enumerate(feats)]
+
+    def place(i, j):
+        """Frame i from the 3D points of frame j: (details that agree, pose, stretch) or None."""
+        ri, di, rj, dj = alike(i, j, lifted)
+        ok = dj > 0
+        if ok.sum() < least:
+            return None
+        X = (rj * (dj * np.exp(stretch[j]))[:, None])[ok] @ c2w[j, :3, :3].T + c2w[j, :3, 3]
+        fit, turn, move, hit = cv2.solvePnPRansac(
+            X, ri[ok][:, :2].copy(), np.eye(3), None, iterationsCount=300,
+            reprojectionError=4 / now.K[i, 0, 0], flags=cv2.SOLVEPNP_SQPNP)
+        if not fit or hit is None or len(hit) < max(least, 0.5 * ok.sum()):
+            return None
+        R, hit = cv2.Rodrigues(turn)[0], hit[:, 0]
+        z, own = (X[hit] @ R.T + move[:, 0])[:, 2], di[ok][hit]
+        use = (own > 0) & (z > 0)
+        if use.sum() < 8:
+            return None
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = R.T, -R.T @ move[:, 0]
+        return len(hit), T, float(np.median(np.log(z[use] / own[use])))
+
+    while True:
+        size = np.bincount(group, minlength=n)[group]
+        best = None
+        for i in np.where(size < size.max())[0]:
+            for j in np.where(size > size[i])[0]:
+                if i in found or group[i] == group[j]:
+                    continue
+                key = i, j, j in found                   # j may have moved since the last look
+                if key not in tried:
+                    tried[key] = place(i, j)
+                if tried[key] and (best is None or tried[key][0] > best[0]):
+                    best = *tried[key], int(i), int(j)
+        if best is None:
+            return found
+        _, T, s, i, j = best
+        found[i], c2w[i], stretch[i], group[i] = (T, s), T, s, group[j]
+
+
+def _slide_home(now, alike, group, reach=1.0, least=3):
+    """Slides a small loose group along the ceiling to where its border lines fit the others.
+
+    For photos that share too few details with the rest to be placed by them. The corner of a
+    ceiling border still fits in one place only. A move counts when several pairs of photos ask
+    for the same one, and only if it is too far for the matching that follows."""
+    lay = find_layout(now)
+    if lay.chosen["ceiling"] is None:
+        return {}
+    size = np.bincount(group, minlength=len(group))
+    main = size.argmax()
+    if size[main] == len(group):
+        return {}
+    flat, found = _ceiling_edges(now, lay), {}
+    for k in np.where((size > 0) & (np.arange(len(size)) != main))[0]:
+        mine = [i for i in flat if group[i] == k]
+        if not mine:
+            continue
+        centre = np.append(np.mean([np.argwhere(flat[i][1] > 0).mean(0)[::-1] for i in mine], 0), 1)
+        votes = [(j, M, (M @ centre - centre[:2]) / COARSE) for i in mine for j in flat
+                 if group[j] == main
+                 and (M := _slide(flat[i], flat[j], round(reach * COARSE), COARSE)) is not None]
+        if len(votes) < least:
+            continue
+        shift = np.array([v[2] for v in votes])
+        same = np.linalg.norm(shift[:, None] - shift[None], axis=2) < 0.15
+        lead = same.sum(1).argmax()
+        with_it = np.where(same[lead])[0]
+        if (len(with_it) < max(least, 0.5 * len(votes)) or len({votes[v][0] for v in with_it}) < 2
+                or np.linalg.norm(shift[lead]) < 0.3):
+            continue
+        # The same move for the cameras: a turn about the vertical and a step.
+        angle = [np.arctan2(votes[v][1][0, 1], votes[v][1][0, 0]) for v in with_it]
+        middle = np.argsort(angle)[len(angle) // 2]
+        M, turn = votes[with_it[middle]][1], np.eye(3)
+        turn[np.ix_([0, 2], [0, 2])] = M[:, :2]
+        corner = lay.lo * [1, 0, 1]
+        step = np.array([M[0, 2], 0, M[1, 2]]) / COARSE + corner - turn @ corner
+        for i in np.where(group == k)[0]:
+            T = now.c2w[i].copy()
+            T[:3, :3] = lay.R.T @ turn @ lay.R @ T[:3, :3]
+            T[:3, 3] = lay.R.T @ (turn @ (lay.R @ T[:3, 3]) + step)
+            found[int(i)] = T, 0.0
+    return found
+
+
+def _moved(obs, total, g):
+    """The matches as they look after the stretch and zoom found so far."""
+    zoom = np.array([np.exp(-g), np.exp(-g), 1])
+    return dict(obs, ri=obs["ri"] * zoom, rj=obs["rj"] * zoom, f=obs["f"] * np.exp(g),
+                di=obs["di"] * np.exp(total[obs["i"]]), dj=obs["dj"] * np.exp(total[obs["j"]]))
+
+
+def _overlaid(now, rec, reach=0.45, px=120):
+    """Matches between photos laid flat on the same wall, floor or ceiling.
+
+    From across the room and from below, the same ceiling border looks too different to be
+    recognised. Laid flat on the ceiling, both photos show it alike and about in the same place,
+    so a detail only has to be compared with what lies within `reach` metres of it."""
+    lay = find_layout(now)
+    n = len(now.depth)
+    rows, pairs = {k: [] for k in ROWS}, 0
+    for side, (axis, _) in SIDES.items():
+        if lay.chosen[side] is None:
+            continue
+        P = _grid(lay, side, px)
+        flat = [_lay_flat(now, i, P, lay.R[axis]) for i in range(n)]
+        for i in range(n):
+            for j in range(i + 1, n):
+                if flat[i] is None or flat[j] is None:
+                    continue
+                m = _nearby(flat[i], flat[j], reach * px, px)
+                if m is None:
+                    continue
+                pairs += _keep(rows, rec, i, j, flat[i][2][m[0]], flat[j][2][m[1]])
+    out = {k: np.concatenate(v) if v else np.zeros(0) for k, v in rows.items()}
+    out["pairs"] = pairs
+    return out
+
+
+def _keep(rows, rec, i, j, uvi, uvj) -> int:
+    ri, di = _lift(uvi, rec.depth[i], rec.conf[i], rec.K[i])
+    rj, dj = _lift(uvj, rec.depth[j], rec.conf[j], rec.K[j])
+    ok = (di > 0) & (dj > 0)
+    c = int(ok.sum())
+    if c < 8:
+        return 0
+    for name, v in (("i", np.full(c, i)), ("j", np.full(c, j)), ("ri", ri[ok]), ("rj", rj[ok]),
+                    ("di", di[ok]), ("dj", dj[ok]), ("f", np.full(c, rec.K[:, 0, 0].mean()))):
+        rows[name].append(v)
+    return 1
 
 
 def _square(K, f, squash):
@@ -60,8 +264,10 @@ def _square(K, f, squash):
     return K
 
 
-def _flats(rec, reach, per=80):
-    """Samples of flat surfaces: which frame, where, and the room plane they should lie on."""
+def _flats(rec, reach, slid=(), per=80):
+    """Samples of flat surfaces: which frame, where, and the room plane they should lie on.
+    A photo in `slid` was placed by its ceiling. The slivers of wall it shows at a steep angle
+    are no reason to turn it away from there."""
     lay = find_layout(rec)
     rng = np.random.default_rng(0)
     rows = []
@@ -73,8 +279,16 @@ def _flats(rec, reach, per=80):
         ray = np.stack([(xx + 0.5 - rec.K[i][0, 2]) / rec.K[i][0, 0],
                         (yy + 0.5 - rec.K[i][1, 2]) / rec.K[i][1, 1], np.ones(len(xx))], 1)
         for side, (axis, sign) in SIDES.items():
+            if i in slid and side not in ("floor", "ceiling"):
+                continue
             cands = lay.candidates[side]
-            strong = [c.offset for c in cands if c.area >= 0.5 * max(k.area for k in cands)]
+            lead = max((c.area for c in cands), default=0)
+            strong = [c.offset for c in cands if c.area >= 0.5 * lead]
+            wall = lay.offset(side)
+            if len(lay.sheets(side)) > 1:                # the nearest layer may be the wrong
+                strong = [x for x in strong if abs(x - wall) > RECESS]    # one: details decide
+            elif lay.chosen[side] is not None:           # one wall that frames disagree about
+                strong = [wall] + [x for x in strong if abs(x - wall) > RECESS]
             if not strong:
                 continue
             gap = np.abs(P[:, axis][:, None] - np.array(strong))
@@ -115,32 +329,29 @@ def _lift(uv, depth, conf, K):
     return ray, d
 
 
-def _matches(feats, depth, conf, K, c2w, progress):
-    n = len(feats)
-    rows = {k: [] for k in ("i", "j", "ri", "rj", "di", "dj", "f")}
+def _matches(alike, depth, conf, K, c2w, progress, within=None, follow=None):
+    n = len(alike.feats)
+    rows = {k: [] for k in ROWS}
     pairs = 0
-    lifted = [_lift(uv, depth[i], conf[i], K[i]) for i, (uv, _) in enumerate(feats)]
+    lifted = [_lift(uv, depth[i], conf[i], K[i]) for i, (uv, _) in enumerate(alike.feats)]
     look = c2w[:, :3, 2]
-    todo = [(i, j) for i in range(n) for j in range(i + 1, n) if look[i] @ look[j] > 0.2]
+    todo = [(i, j) for i in range(n) for j in range(i + 1, n)
+            if look[i] @ look[j] > 0.2 and (within is None or j - i <= within)]
     for k, (i, j) in enumerate(todo):
         if k % 40 == 0:
             progress("Lining up the frames", k / len(todo))
-        A, B = feats[i][1], feats[j][1]
-        if len(A) < 20 or len(B) < 20:
+        seen = [alike(i, j, lifted)]
+        if follow is not None and j == i + 1 and len(follow[i]):     # followed through the video
+            t = follow[i]
+            seen.append((*_lift(t[:, :2], depth[i], conf[i], K[i]),
+                         *_lift(t[:, 2:], depth[j], conf[j], K[j])))
+        ri, di, rj, dj = (np.concatenate(x) for x in zip(*seen))
+        ok = (di > 0) & (dj > 0)
+        ri, di, rj, dj = ri[ok], di[ok], rj[ok], dj[ok]
+        if len(ri) < 12:
             continue
-        sim = torch.from_numpy(A) @ torch.from_numpy(B).T
-        top, idx = sim.topk(2, dim=1)
-        back = sim.argmax(0)
-        dist = (2 - 2 * top).clamp(min=1e-9).sqrt()
-        good = (dist[:, 0] < 0.8 * dist[:, 1]) & (back[idx[:, 0]] == torch.arange(len(A)))
-        a = np.where(good.numpy())[0]
-        b = idx[a, 0].numpy()
-        ok = (lifted[i][1][a] > 0) & (lifted[j][1][b] > 0)
-        a, b = a[ok], b[ok]
-        if len(a) < 12:
-            continue
-        ri, di, rj, dj = lifted[i][0][a], lifted[i][1][a], lifted[j][0][b], lifted[j][1][b]
-        keep = _rigid_inliers(ri * di[:, None], rj * dj[:, None], c2w[i], c2w[j])
+        keep = _rigid_inliers(ri * di[:, None], rj * dj[:, None], c2w[i], c2w[j],
+                              within is not None)
         if keep.sum() < 12:
             continue
         sel = np.where(keep)[0]
@@ -157,8 +368,39 @@ def _matches(feats, depth, conf, K, c2w, progress):
     return out
 
 
-def _rigid_inliers(X, Y, Ti, Tj, tries=300):
-    """Matches that one rigid move (with a small stretch) explains, near the network's guess."""
+class _Alike:
+    """Details that look the same in two frames and like nothing else there. What looks alike
+    does not depend on where the cameras are, so each pair of frames is compared only once."""
+
+    def __init__(self, feats):
+        self.feats, self.known = feats, {}
+
+    def __call__(self, i, j, lifted):
+        if (i, j) not in self.known:
+            if (j, i) in self.known:
+                self.known[i, j] = self.known[j, i][::-1]
+            else:
+                self.known[i, j] = self._compare(self.feats[i][1], self.feats[j][1])
+        a, b = self.known[i, j]
+        return lifted[i][0][a], lifted[i][1][a], lifted[j][0][b], lifted[j][1][b]
+
+    @staticmethod
+    def _compare(A, B):
+        if len(A) < 20 or len(B) < 20:
+            return np.zeros(0, int), np.zeros(0, int)
+        sim = torch.from_numpy(A) @ torch.from_numpy(B).T
+        top, idx = sim.topk(2, dim=1)
+        back = sim.argmax(0)
+        dist = (2 - 2 * top).clamp(min=1e-9).sqrt()
+        good = (dist[:, 0] < 0.8 * dist[:, 1]) & (back[idx[:, 0]] == torch.arange(len(A)))
+        a = np.where(good.numpy())[0]
+        return a, idx[a, 0].numpy()
+
+
+def _rigid_inliers(X, Y, Ti, Tj, following=False, tries=300):
+    """Matches that one rigid move (with a small stretch) explains, near the current guess.
+    Between frames that follow each other a small step is always possible too, because the
+    network sometimes puts a single camera metres away from its neighbours."""
     rng = np.random.default_rng(0)
     reach = np.maximum(0.06, 0.05 * np.minimum(X[:, 2], Y[:, 2]))
     guess = np.linalg.inv(Tj) @ Ti
@@ -171,7 +413,10 @@ def _rigid_inliers(X, Y, Ti, Tj, tries=300):
         R, t, c = fit
         # Repeating wallpaper and tiles give perfect but wrong matches; stay near the guess.
         turn = np.degrees(np.arccos(np.clip((np.trace(R @ guess[:3, :3].T) - 1) / 2, -1, 1)))
-        if turn > 25 or not 0.75 < c < 1.33 or np.linalg.norm(t - guess[:3, 3]) > 1.0:
+        step = np.linalg.norm(t - guess[:3, 3])
+        if following:
+            step = min(step, np.linalg.norm(t))
+        if turn > (45 if following else 25) or not 0.75 < c < 1.33 or step > 1.0:
             continue
         hit = np.linalg.norm(c * X @ R.T + t - Y, axis=1) < reach
         if hit.sum() > best.sum():
@@ -203,8 +448,8 @@ def _rot(w):
 
 
 def _solve(obs, c2w, n, rounds=(60., 30., 15., 8., 5., 4., 4., 4.), flat=None):
-    """Gauss-Newton over 7 numbers per frame (turn, move, stretch) and one zoom for all. The scale of what counts as
-    a good match shrinks each round, so wrong matches lose their pull."""
+    """Gauss-Newton over 7 numbers per frame (turn, move, stretch) and one zoom for all. The
+    scale of what counts as a good match shrinks each round, so wrong matches lose their pull."""
     T = lambda x: torch.as_tensor(x, dtype=torch.float64)
     I, J = torch.as_tensor(obs["i"]).long(), torch.as_tensor(obs["j"]).long()
     ri, rj, di, dj, f = (T(obs[k]) for k in ("ri", "rj", "di", "dj", "f"))
@@ -265,8 +510,8 @@ def _solve(obs, c2w, n, rounds=(60., 30., 15., 8., 5., 4., 4., 4.), flat=None):
             Jm = jac(one, 11)(zero, *args)
             _add(H, g, Jm, r, w / 4, I, J)
             cargs = (R[A], t[A], R[A + 1], t[A + 1], dR0, dt0)
-            _add(H, g, jac(chain, 6)(zero, *cargs), val(chain, 6)(zero, *cargs),
-                 torch.full((n - 1,), 4.0, dtype=torch.float64), A, A + 1)
+            r = val(chain, 6)(zero, *cargs)                  # may be plain wrong for one camera
+            _add(H, g, jac(chain, 6)(zero, *cargs), r, 4 / (1 + (r ** 2).sum(1) / 36) ** 2, A, A + 1)
             if flat is not None:
                 pargs = (R[F], t[F], s[F], *fargs)
                 r = val(off_plane, 7)(zero, *pargs)

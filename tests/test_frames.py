@@ -33,3 +33,21 @@ def test_upright_phone_videos_are_turned(monkeypatch, tag, shape):
     assert out[0].image.shape[:2] == shape
     if tag == 90:
         assert out[0].image[:30].mean() > 200              # the bright strip is on top
+
+
+def test_neighbouring_picks_always_overlap():
+    rng = np.random.default_rng(1)
+    motion = rng.gamma(0.6, 0.05, 700)                      # stops, slow parts and quick turns
+    sharp = rng.uniform(50, 1000, 700)
+    n = frames._enough(motion)
+    path = np.cumsum(motion)
+    keep = frames._choose(sharp, motion, n)
+    step = path[-1] / n
+    assert len(keep) == n
+    assert np.diff(path[keep]).max() < 1.75 * step          # it was up to two steps before
+
+
+def test_more_camera_motion_means_more_frames():
+    assert frames._enough(np.full(100, 0.01)) == 24
+    assert 24 < frames._enough(np.full(100, 0.15)) < 48
+    assert frames._enough(np.full(100, 1.0)) == 48

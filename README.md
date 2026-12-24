@@ -26,7 +26,7 @@ Start it and open http://localhost:8000:
 python -m roomview serve
 ```
 
-The first room also downloads two open models (1.9 GB, once). After that, a 90-second phone video took about 6 minutes, plus Claude's time, on a 6-core laptop with no graphics card.
+The first room also downloads two open models (1.9 GB, once). After that, a 90-second phone video took about 9 minutes, plus Claude's time and about 1 minute per repair round, on a 6-core laptop with no graphics card.
 
 To open the page on a phone on the same Wi-Fi, start it with `--host 0.0.0.0` and visit `http://<your computer's IP>:8000`. Anyone on that network can then open it, so do this only on a network you trust.
 
@@ -40,7 +40,7 @@ python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
 
 - Without a key it still works, but nothing corrects the scale, so sizes are rougher. The page says so.
 - The key's organisation must allow 30-day data retention, which Claude Opus 5.6 needs. If it does not, set `ROOMVIEW_CLAUDE_MODEL=claude-opus-5-5` in `.env`.
-- What leaves your machine: up to 32 still frames, sent to the Claude API. The video itself does not, and the server deletes both once the room is built.
+- What leaves your machine: up to 48 still frames, sent to the Claude API. The video itself does not, and the server deletes both once the room is built.
 - The result is one HTML file of a few MB with everything inside. It opens offline and can be sent on WhatsApp.
 
 ## How to film
@@ -64,11 +64,16 @@ Parts of the room the video never showed are drawn with stripes. They are not ma
 video ─► sharpest frames ─► camera positions + depth ─► walls, floor, ceiling
                            (Depth Anything 3, corrected)     (geometry)
                                                                 │
-      3D room in one HTML file ◄─ textured mesh ◄─ Claude fixes scale and walls,
-                                                    names things, writes the notes
+                                   textured mesh ◄─ Claude fixes scale and walls,
+                                         │          names things, writes the notes
+                                         ▼
+      3D room in one HTML file ◄─ Claude compares it with the photos, orders repairs,
+                                  and it is rebuilt (up to 4 rounds)
 ```
 
 The split that matters: **geometry measures, Claude judges.** Claude never estimates a length. It looks for things whose real size is known (floor tiles, doors, a mattress), points at their ends, and a tool compares the known size with the 3D model. It can also overrule a wall, for example when a mirror created a fake room behind it.
+
+When the room is built, Claude gets photos and the model side by side and orders repairs for what looks broken, such as a doubled fan or a wardrobe in pieces. A repair stays only if the model then measurably matches the photos better.
 
 | File | What it does |
 |---|---|
@@ -78,7 +83,9 @@ The split that matters: **geometry measures, Claude judges.** Claude never estim
 | `roomview/layout.py` | finds the six planes of the room |
 | `roomview/tools.py` | the measuring tools, and how several rulers are combined |
 | `roomview/agent.py` | the Claude agent that uses those tools |
+| `roomview/settle.py` | slides photos a little so they meet on walls and ceiling |
 | `roomview/mesh.py`, `glb.py` | the textured 3D room |
+| `roomview/repair.py` | compares the finished room with the photos, and the repair rounds |
 | `web/viewer.*` | what the renter sees |
 | `roomview/server.py`, `web/index.html` | upload page |
 
@@ -86,9 +93,10 @@ Why it is built this way, and what else was considered: [DECISIONS.md](DECISIONS
 
 ## How accurate it is
 
-- **A real bedroom, filmed on a phone:** without a tape, width and height came within 1% and length within 4%. The first try was 5 to 9% too big, and the method was corrected after seeing the tape, so a second room still has to confirm this.
-- **Six laser-scanned test rooms:** proportions within 1% in four, within 3% in the other two.
-- **Not done yet:** a run of the Claude agent with a real API key. In the tests above the known-size objects were picked outside the app, with the same tools the agent gets.
+- **A second real bedroom, measured blind:** the estimate was written down before anyone gave a tape number. Width 0.8% too big, length 1.5% and height 2.3% too small, where the app claimed "within about 7%". A later version, which places the ceiling photos better, makes the walls 3 to 4% too short and the height right. So expect up to about 4%, not 1%.
+- **The first real bedroom:** without a tape, width and length came within 1%, and the height 4% too tall. The first try was 5 to 9% too big, and the method was corrected after seeing that tape, so this one is not a blind test.
+- **Six laser-scanned test rooms:** proportions within 1% in five, within 2.3% in the other. The size itself, before Claude or a tape corrects it, is 2 to 15% too small.
+- **Not done yet:** a run of the Claude agent with a real API key. In the tests above the known-size objects were picked outside the app, and so were the repairs in the finished room.
 
 All numbers, and what went wrong on the way: [eval/RESULTS.md](eval/RESULTS.md).
 

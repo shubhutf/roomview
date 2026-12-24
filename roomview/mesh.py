@@ -11,6 +11,8 @@
 3. Put a flat backing behind each surface, so windows, doorways and glass show the video
    instead of a hole.
 4. Give every triangle the video frame that saw it best, so it keeps photo sharpness.
+5. Where triangles from two frames meet, shade both towards each other, so the border between
+   a brighter and a darker photo does not show as a jagged edge.
 """
 from dataclasses import dataclass, replace
 
@@ -21,6 +23,7 @@ from skimage.measure import marching_cubes
 
 from .layout import SIDES, Layout, surface
 from .reconstruct import Reconstruction
+from .settle import move
 
 SNAP = 0.07            # metres
 MAX_VOXELS = 7_000_000
@@ -36,6 +39,7 @@ class RoomMesh:
     uv: np.ndarray           # per face corner: F,3,2 in [0,1], v down
     textures: list[np.ndarray]
     wall_colour: dict[str, list[int]]
+    shade: np.ndarray | None = None   # per face corner: F,3,3 brightness correction, 1 = none
 
 
 def room_cameras(rec: Reconstruction, lay: Layout) -> np.ndarray:
@@ -91,7 +95,81 @@ def _narrow(depth, f, width=0.3, step=0.15):
     return out
 
 
-def _fans(depth, K, c2r, height):
+def _whole_fan(image, K, c2r, v, u, y, reach=0.78):
+    """The pixels of a whole fan when only its motor stands out in the depth map.
+
+    Thin blades often melt into the ceiling there, but not in the photo. So their colour is
+    cut out around the motor, no further than blades reach. Returns None unless what comes out
+    is as thin as a fan."""
+    h, w = image.shape[:2]
+    vv, uu = np.mgrid[0:h, 0:w]
+    ray = np.stack([(uu + 0.5 - K[0, 2]) / K[0, 0], (vv + 0.5 - K[1, 2]) / K[1, 1],
+                    np.ones((h, w))], -1) @ c2r[:3, :3].T
+    up = ray[..., 1] > 0.15 * np.linalg.norm(ray, axis=-1)
+    at = ray[..., [0, 2]] * ((y - c2r[1, 3]) / np.where(up, ray[..., 1], 1))[..., None]
+    round_it = up & (np.linalg.norm(at - np.median(at[v, u], 0), axis=-1) < reach)
+    mask = np.where(round_it, cv2.GC_PR_BGD, cv2.GC_BGD).astype(np.uint8)
+    mask[v, u] = cv2.GC_FGD
+    if len(v) < 50 or (mask == cv2.GC_PR_BGD).sum() < 4 * len(v):
+        return None
+    cv2.setRNGSeed(0)
+    cv2.grabCut(cv2.cvtColor(image, cv2.COLOR_RGB2BGR), mask, None, np.zeros((1, 65)),
+                np.zeros((1, 65)), 6, cv2.GC_INIT_WITH_MASK)
+    fan = np.isin(mask, (cv2.GC_FGD, cv2.GC_PR_FGD)).astype(np.uint8)
+    _, comp = cv2.connectedComponents(fan)
+    fan = np.isin(comp, np.setdiff1d(comp[v, u], 0))
+    if fan.sum() > 0.35 * round_it.sum():
+        return None
+    return np.nonzero(fan | (round_it & _third_blade(at, fan, np.median(at[v, u], 0), reach)))
+
+
+def _add_blades(p, image, shape, K, c2r):
+    """Turns the motor of a fan into the whole fan, if the photo shows one."""
+    if p["wide"] < 0.15:
+        return
+    small = cv2.resize(image, shape[::-1], interpolation=cv2.INTER_AREA)
+    y = float(np.median(p["y"]))
+    more = _whole_fan(small, K, c2r, p["v"], p["u"], y)
+    if more is None:
+        return
+    v, u = more
+    ray = np.stack([(u + 0.5 - K[0, 2]) / K[0, 0], (v + 0.5 - K[1, 2]) / K[1, 1],
+                    np.ones(len(u))], 1) @ c2r[:3, :3].T
+    P = c2r[:3, 3] + ray * ((y - c2r[1, 3]) / ray[:, 1])[:, None]
+    lo, hi = np.percentile(P, [3, 97], axis=0)
+    wide = max(hi[0] - lo[0], hi[2] - lo[2])
+    if wide > 0.6:
+        p.update(v=v, u=u, P=P, ray=ray, mid=np.median(P, axis=0), wide=wide, whole=True)
+
+
+def _third_blade(at, fan, middle, reach, cell=0.01):
+    """Fans have three blades. Where one shines just like the ceiling behind it, the other two
+    still tell where it must be: a spot belongs to it if both others are there one turn on."""
+    n = 2 * int(np.ceil(1.3 * reach / cell)) + 1
+    seen = np.zeros((n, n), np.uint8)
+
+    def look_up(P):
+        k = np.round((P - middle) / cell).astype(int) + n // 2
+        ok = ((k >= 0) & (k < n)).all(-1)
+        return np.where(ok[..., None], k, 0), ok
+
+    k, ok = look_up(at[fan])
+    seen[k[ok, 0], k[ok, 1]] = 1
+    seen = cv2.morphologyEx(seen, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    turns = [np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+             for a in np.radians([120, 240])]
+
+    def after_turn(P, turn, c):
+        k, ok = look_up((P - c) @ turn.T + c)
+        return ok & (seen[k[..., 0], k[..., 1]] > 0)
+
+    some = at[fan][::max(1, fan.sum() // 2000)]
+    centres = [middle + cell * np.array([a, b]) for a in range(-8, 9, 2) for b in range(-8, 9, 2)]
+    centre = max(centres, key=lambda c: after_turn(some, turns[0], c).sum())
+    return after_turn(at, turns[0], centre) & after_turn(at, turns[1], centre)
+
+
+def _fans(depth, K, c2r, height, images=None):
     """Ceiling fans: for each frame that shows one, its pixels and their place in the room.
 
     A fan is level, but the depth in one photo often tilts it. So its points are moved along
@@ -110,9 +188,13 @@ def _fans(depth, K, c2r, height):
             lo, hi = np.percentile(P, [3, 97], axis=0)
             if steep and lo[1] > 0.55 * height:                      # seen from below, up high
                 wide = max(hi[0] - lo[0], hi[2] - lo[2])
-                parts.append(dict(i=i, v=v, u=u, P=P, ray=ray, eye=c2r[i][:3, 3],
-                                  mid=np.median(P, axis=0), wide=wide,
-                                  whole=wide > 0.7 and wide > 1.5 * (hi[1] - lo[1])))
+                part = dict(i=i, v=v, u=u, P=P, ray=ray, eye=c2r[i][:3, 3], y=P[:, 1],
+                            mid=np.median(P, axis=0), wide=wide,
+                            whole=wide > 0.7 and wide > 1.5 * (hi[1] - lo[1]))
+                parts.append(part)
+    if images is not None and not any(p["whole"] for p in parts):
+        for p in parts:                                              # at most motors so far
+            _add_blades(p, images[p["i"]], depth[p["i"]].shape, K[p["i"]], c2r[p["i"]])
     fans = []
     for p in sorted(parts, key=lambda p: -p["wide"]):
         near = [f for f in fans if np.hypot(*(f[0]["mid"] - p["mid"])[[0, 2]]) < 0.8]
@@ -121,10 +203,35 @@ def _fans(depth, K, c2r, height):
         elif p["whole"]:
             fans.append([p])
     for fan in fans:
-        y = np.median(np.concatenate([p["P"][:, 1] for p in fan if p["whole"]]))
+        y = np.median(np.concatenate([p["y"] for p in fan if p["whole"]]))
         for p in fan:
             p["P"] = p["eye"] + p["ray"] * ((y - p["eye"][1]) / p["ray"][:, 1])[:, None]
     return [p for fan in fans for p in fan]
+
+
+def _behind_fans(fans, c2r, K, shape, aim, height, reach=0.15):
+    """Per frame, the pixels where a fan hangs in front. Not every frame shows a fan clearly
+    enough to notice it there, but once one does, its place is known for all."""
+    h, w = shape
+    out = np.zeros((len(c2r), h, w), bool)
+    if not fans:
+        return out
+    P = np.concatenate([p["P"] for p in fans])
+    for i in range(len(c2r)):
+        Q = aim(np.column_stack([P[:, 0], np.full(len(P), height), P[:, 2]]), i)
+        Q[:, 1] = P[:, 1]                                # it slides along with the ceiling
+        cam = (Q - c2r[i][:3, 3]) @ c2r[i][:3, :3]
+        cam = cam[cam[:, 2] > 0.2]
+        u = cam[:, 0] / cam[:, 2] * K[i][0, 0] + K[i][0, 2]
+        v = cam[:, 1] / cam[:, 2] * K[i][1, 1] + K[i][1, 2]
+        ok = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        if ok.any():
+            m = np.zeros((h, w), np.uint8)
+            m[v[ok].astype(int), u[ok].astype(int)] = 1
+            r = int(np.ceil(reach * K[i][0, 0] / np.median(cam[ok, 2])))    # cameras are not exact
+            out[i] = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                                             (2 * r + 1, 2 * r + 1))) > 0
+    return out
 
 
 def _sheets(parts, shape, min_px=100):
@@ -155,7 +262,33 @@ def _sheets(parts, shape, min_px=100):
     return np.concatenate(V), np.concatenate(F), np.concatenate(L)
 
 
-def _flatten(rec, lay, narrow, reach=0.16):
+def _square(depth, K, c2r, boxes, room, front=0.25, spill=0.1):
+    """Cupboards are boxes, but glossy doors reflect the room and get a wild depth. Put every
+    pixel that looks at the box exactly on it, unless something clearly stands in front.
+    Pixels just past its edge look at the wall or floor behind it (`room`: its two corners)."""
+    h, w = depth.shape
+    v, u = np.mgrid[:h, :w]
+    ray = np.stack([(u + 0.5 - K[0, 2]) / K[0, 0], (v + 0.5 - K[1, 2]) / K[1, 1],
+                    np.ones((h, w))], -1) @ c2r[:3, :3].T
+    ray = np.where(np.abs(ray) < 1e-9, 1e-9, ray)
+    eye, out = c2r[:3, 3], depth.copy()
+    shell = np.maximum((room[0] - eye) / ray, (room[1] - eye) / ray).min(-1)
+    for lo, hi in boxes:
+        lo, hi = np.asarray(lo), np.asarray(hi)
+        if ((eye > lo) & (eye < hi)).all():
+            continue
+        a, b = (lo - eye) / ray, (hi - eye) / ray
+        near, far = np.minimum(a, b).max(-1), np.maximum(a, b).min(-1)
+        hit = (near < far) & (near > 0.05)
+        P = eye + ray * depth[..., None]
+        close = ((P > lo - spill) & (P < hi + spill)).all(-1) & (depth > 0)
+        out[hit & (depth > near - front)] = near[hit & (depth > near - front)]
+        past = close & ~hit                               # blurred over the edge of the box
+        out[past] = np.maximum(shell[past], 0)
+    return out
+
+
+def _flatten(rec, lay, narrow, boxes=(), c2r=None, reach=0.16):
     """Depth with walls made flat (for painting), and the same without object outlines
     (for building the surface; 0 = ignore)."""
     painted, solid = rec.depth.copy(), rec.depth.copy()
@@ -165,12 +298,17 @@ def _flatten(rec, lay, narrow, reach=0.16):
         eye = lay.R @ rec.c2w[i, :3, 3]
         gap = np.full(d.shape, reach)
         for side, (axis, sign) in SIDES.items():
-            at = lay.offset(side)
+            sheets = np.array(lay.sheets(side))
+            at = sheets[np.abs(P[..., axis, None] - sheets).argmin(-1)]
             off = np.abs(P[..., axis] - at)
             run = P[..., axis] - eye[axis]
             m = (off < gap) & (N[..., axis] * sign > 0.85) & (np.abs(run) > 0.1) & ~narrow[i]
-            painted[i][m] = d[m] * ((at - eye[axis]) / run[m])
+            painted[i][m] = d[m] * ((at[m] - eye[axis]) / run[m])
             gap[m] = off[m]
+        if boxes:
+            w, h, l = lay.size
+            room = np.array([[-w / 2, 0, -l / 2], [w / 2, h, l / 2]])
+            painted[i] = _square(painted[i], rec.K[i], c2r[i], boxes, room)
         box = np.ones((3, 3), np.uint8)
         jump = cv2.dilate(painted[i], box) - cv2.erode(painted[i], box)
         solid[i] = np.where(jump > 0.08 * painted[i], 0, painted[i])
@@ -274,27 +412,43 @@ def _backing(half, height, cell=0.08, gap=0.012):
     return np.concatenate(V), np.concatenate(F)
 
 
-def _label_faces(verts, faces, rec, c2r, sharp, see_through=False, slack=0.06):
-    """Best frame per triangle, preferring the same frame as its neighbours (fewer seams)."""
+def _label_faces(verts, faces, rec, c2r, sharp, aim, see_through=False, slack=0.06, prefer=(),
+                 veil=None, half=None):
+    """Best frame per triangle, preferring the same frame as its neighbours (fewer seams).
+    A photo taken from outside, through the doorway, must not paint the wall it looks past.
+    Where `veil` says something hangs in front, a frame is only used if no other one can be.
+    Also returns which triangles that happened to."""
     tri = verts[faces]
     centre = tri.mean(1)
     n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-12
     F, M = len(faces), len(c2r)
-    score = np.zeros((F, M), np.float32)
+    score, veiled = np.zeros((F, M), np.float32), np.zeros((F, M), bool)
     for i in range(M):
         h, w = rec.depth[i].shape
-        u, v, z, d, ok = _project(centre, c2r[i], rec.K[i], rec.depth[i])
+        u, v, z, d, ok = _project(aim(centre, i), c2r[i], rec.K[i], rec.depth[i])
+        if veil is not None:
+            veiled[:, i] = ok & veil[i][np.clip(v, 0, h - 1).astype(int),
+                                        np.clip(u, 0, w - 1).astype(int)]
         for k in range(3):                               # all corners must be in the picture
-            uu, vv, _, _, inside = _project(tri[:, k], c2r[i], rec.K[i], rec.depth[i])
+            uu, vv, _, _, inside = _project(aim(tri[:, k], i), c2r[i], rec.K[i], rec.depth[i])
             ok &= inside
         close = np.maximum(slack, slack * 0.67 * z)              # not hidden behind something
         ok &= (d > z - close) if see_through else (np.abs(d - z) < close)
+        for axis, end in zip((0, 2), half or ()):
+            if abs(c2r[i][axis, 3]) > end:
+                ok &= np.abs(centre[:, axis] - np.copysign(end, c2r[i][axis, 3])) > 0.03
         ray = c2r[i][:3, 3] - centre
         facing = np.abs((n * ray).sum(1)) / (np.linalg.norm(ray, axis=1) + 1e-9)
         edge = np.minimum.reduce([u / w, v / h, 1 - u / w, 1 - v / h]).clip(0, 0.12) / 0.12
         s = facing / np.maximum(z, 0.6) * (0.3 + 0.7 * edge) * sharp[i]
+        for frame, x1, y1, x2, y2 in prefer:
+            if frame == i:
+                s = s * np.where((u > x1 * w) & (u < x2 * w) & (v > y1 * h) & (v < y2 * h), 20, 1)
         score[:, i] = np.where(ok & (facing > 0.12), s, 0)
+    clear = np.where(veiled, 0, score)
+    hidden = score.any(1) & ~clear.any(1)
+    score = np.where(hidden[:, None], score, clear)
     best = score.max(1)
     valid = score > 0
     label = np.where(best > 0, score.argmax(1), -1)
@@ -317,10 +471,10 @@ def _label_faces(verts, faces, rec, c2r, sharp, see_through=False, slack=0.06):
         if (new != label).mean() < 0.001:
             break
         label = new
-    return label, score
+    return label, hidden
 
 
-def _even_exposure(verts, rec, c2r, textures):
+def _even_exposure(verts, rec, c2r, textures, aim=lambda P, i: P):
     """Phones change exposure while panning; find one gain per frame that evens it out."""
     rng = np.random.default_rng(0)
     P = verts[rng.choice(len(verts), min(6000, len(verts)), replace=False)]
@@ -328,7 +482,7 @@ def _even_exposure(verts, rec, c2r, textures):
     col = np.full((len(P), M, 3), np.nan)
     for i in range(M):
         h, w = rec.depth[i].shape
-        u, v, z, d, ok = _project(P, c2r[i], rec.K[i], rec.depth[i])
+        u, v, z, d, ok = _project(aim(P, i), c2r[i], rec.K[i], rec.depth[i])
         ok &= np.abs(d - z) < 0.05
         blur = cv2.GaussianBlur(textures[i], (0, 0), 4)
         H, W = blur.shape[:2]
@@ -357,17 +511,73 @@ def _even_exposure(verts, rec, c2r, textures):
     return [np.clip(t * gains[i], 0, 255).astype(np.uint8) for i, t in enumerate(textures)]
 
 
+def _level_seams(verts, faces, label, uv, textures, hold=0.08, pull=0.002):
+    """One smooth brightness correction per frame patch, so that patches agree where they meet.
+
+    Unknown: a correction (log, per colour) for every vertex in every patch it belongs to.
+    Wanted: no difference across a seam, slow change inside a patch, little change overall.
+    """
+    from scipy.sparse import coo_matrix, diags
+    from scipy.sparse.linalg import cg
+    shade = np.ones((len(faces), 3, 3))
+    # Surfaces that lie on top of each other have separate vertices; join them by position.
+    _, spot = np.unique(np.round(verts / 0.02).astype(np.int64), axis=0, return_inverse=True)
+    spot, on = spot.ravel(), label >= 0
+    M = len(textures)
+    key = spot[faces[on]] * M + label[on][:, None]
+    nodes, idx = np.unique(key, return_inverse=True)
+    idx, n = idx.reshape(-1, 3), len(nodes)
+    colour, count = np.zeros((n, 3)), np.zeros(n)
+    where = label[on]
+    for i in np.unique(where):
+        blur = cv2.GaussianBlur(textures[i], (0, 0), 6)
+        H, W = blur.shape[:2]
+        m = where == i
+        q = uv[on][m].reshape(-1, 2)
+        c = blur[np.clip(q[:, 1] * H, 0, H - 1).astype(int), np.clip(q[:, 0] * W, 0, W - 1).astype(int)]
+        np.add.at(colour, idx[m].ravel(), np.log(np.maximum(c.astype(float), 8)))
+        np.add.at(count, idx[m].ravel(), 1)
+    colour /= count[:, None]
+    same = nodes[1:] // M == nodes[:-1] // M              # one spot, two frames
+    a, b = np.where(same)[0], np.where(same)[0] + 1
+    diff = colour[b] - colour[a]
+    fits = np.abs(diff).max(1) < 0.7                      # else they show different things
+    a, b, diff = a[fits], b[fits], diff[fits]
+    e = np.unique(np.sort(np.concatenate([idx[:, [0, 1]], idx[:, [1, 2]], idx[:, [2, 0]]]), 1), axis=0)
+    p, q = np.concatenate([a, e[:, 0]]), np.concatenate([b, e[:, 1]])
+    w = np.concatenate([np.ones(len(a)), np.full(len(e), hold)])
+    A = coo_matrix((np.concatenate([-w, -w]), (np.concatenate([p, q]), np.concatenate([q, p]))), (n, n))
+    A = (A + diags(-np.asarray(A.sum(1)).ravel() + pull)).tocsr()
+    fix = np.zeros((n, 3))
+    for ch in range(3):
+        rhs = np.bincount(a, diff[:, ch], n) - np.bincount(b, diff[:, ch], n)
+        fix[:, ch] = cg(A, rhs, maxiter=600, M=diags(1 / A.diagonal()))[0]
+    # Brightness may change a lot, colour only a little.
+    level = fix.mean(1, keepdims=True)
+    fix = np.clip(level, -0.6, 0.6) + np.clip(fix - level, -0.12, 0.12)
+    shade[on] = np.exp(fix)[idx]
+    return shade
+
+
 def build_mesh(rec: Reconstruction, lay: Layout, sharpness=None,
-               progress=lambda msg, frac: None) -> RoomMesh:
+               progress=lambda msg, frac: None, repairs=None, settled=None) -> RoomMesh:
     c2r = room_cameras(rec, lay)
     w, height, d = lay.size
     half = (w / 2, d / 2)
     progress("Building the 3D surface", 0.1)
-    fans = _fans(rec.depth, rec.K, c2r, height)
+    fans = _fans(rec.depth, rec.K, c2r, height, rec.images)
     narrow = np.zeros(rec.depth.shape, bool)
     for p in fans:
         narrow[p["i"], p["v"], p["u"]] = True
-    flat, solid = _flatten(rec, lay, narrow)
+    aim = (lambda P, i: move(P, settled[i], lay.size)) if settled else (lambda P, i: P)
+    veil = _behind_fans(fans, c2r, rec.K, rec.depth.shape[1:], aim, height)
+    boxes = list(repairs.boxes.values()) if repairs else []
+    flat, solid = _flatten(rec, lay, narrow, boxes, c2r)
+    if repairs:
+        for i in repairs.drop:
+            flat[i][:] = solid[i][:] = 0
+        fans = [p for p in fans if p["i"] not in repairs.drop
+                and (repairs.fan is None or p["i"] == repairs.fan)]
     # Neither shape nor paint of anything else may come from a fan or its blurred outline.
     grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     for i, m in enumerate(narrow):
@@ -385,26 +595,47 @@ def build_mesh(rec: Reconstruction, lay: Layout, sharpness=None,
     M = len(c2r)
     sharp = np.ones(M) if sharpness is None else np.asarray(sharpness, float)
     sharp = np.clip(sharp / (np.median(sharp) + 1e-9), 0.4, 1.2)
-    label, _ = _label_faces(verts, faces, rec, c2r, sharp)
+    prefer = repairs.paint if repairs else ()
+    label, hidden = _label_faces(verts, faces, rec, c2r, sharp, aim, prefer=prefer, veil=veil,
+                                 half=half)
     bare = label < 0                                     # be less strict where nothing fitted
     if bare.any():
-        label[bare] = _label_faces(verts, faces[bare], rec, c2r, sharp, slack=0.15)[0]
+        label[bare], hidden[bare] = _label_faces(verts, faces[bare], rec, c2r, sharp, aim,
+                                                 slack=0.15, veil=veil, half=half)
     back_v, back_f = _backing(half, height)
-    back_l, _ = _label_faces(back_v, back_f, rec, c2r, sharp, see_through=True)
+    back_l, back_h = _label_faces(back_v, back_f, rec, c2r, sharp, aim, see_through=True, veil=veil,
+                                  half=half)
     keep = back_l >= 0                                   # the rest was never filmed
     thin_v, thin_f, thin_l = _sheets(fans, rec.depth.shape[1:])
     faces = np.concatenate([faces, back_f[keep] + len(verts), thin_f + len(verts) + len(back_v)])
     label = np.concatenate([label, back_l[keep], thin_l])
+    hidden = np.concatenate([hidden, back_h[keep], np.zeros(len(thin_l), bool)])
     verts = np.concatenate([verts, back_v, thin_v])
-    textures = _even_exposure(verts, rec, c2r, rec.images)
+    textures = _even_exposure(verts, rec, c2r, rec.images, aim)
     uv = np.zeros((len(faces), 3, 2))
     for i in range(M):
         m = label == i
         if not m.any():
             continue
         h, wpx = rec.depth[i].shape
-        u, v, *_ = _project(verts[faces[m]].reshape(-1, 3), c2r[i], rec.K[i], rec.depth[i])
+        u, v, *_ = _project(aim(verts[faces[m]].reshape(-1, 3), i), c2r[i], rec.K[i], rec.depth[i])
         uv[m] = np.stack([u / wpx, v / h], 1).reshape(-1, 3, 2)
+
+    # A bit of ceiling the fan hides in every photo gets the colour of the ceiling next to it.
+    if hidden.any():
+        mid = verts[faces].mean(1)
+        up = np.abs(mid[:, 1] - height) < 0.3
+        up[len(faces) - len(thin_f):] = False            # not the fan itself
+        beside = np.where(up & ~hidden & (label >= 0))[0]
+        hidden = np.where(up & hidden)[0]
+        if len(beside) and len(hidden):
+            near = cKDTree(mid[beside]).query(mid[hidden], 60)[1].clip(0, len(beside) - 1)
+            plain = np.median(_brightness(textures, label, uv, beside)[near], 1)
+            fan = _brightness(textures, label, uv, hidden) < 0.7 * plain    # else it is ceiling
+            k = beside[near[fan, 0]]
+            label[hidden[fan]], uv[hidden[fan]] = label[k], uv[k].mean(1, keepdims=True)
+
+    shade = _level_seams(verts, faces, label, uv, textures)
 
     # Triangles must face the room so a wall can be hidden when viewed from outside.
     cams = c2r[:, :3, 3]
@@ -414,8 +645,18 @@ def build_mesh(rec: Reconstruction, lay: Layout, sharpness=None,
     flip = (n * toward).sum(1) < 0
     faces[flip] = faces[flip][:, ::-1]
     uv[flip] = uv[flip][:, ::-1]
+    shade[flip] = shade[flip][:, ::-1]
     return RoomMesh(verts, faces, label, uv, textures,
-                    _wall_colours(verts, faces, label, uv, textures, half, height))
+                    _wall_colours(verts, faces, label, uv, textures, half, height), shade)
+
+
+def _brightness(textures, label, uv, faces):
+    out = np.zeros(len(faces))
+    mid = uv[faces].mean(1).clip(0, 0.999)
+    for i in np.unique(label[faces]):
+        m, t = label[faces] == i, textures[i]
+        out[m] = t[(mid[m, 1] * t.shape[0]).astype(int), (mid[m, 0] * t.shape[1]).astype(int)].mean(-1)
+    return out
 
 
 def _wall_colours(verts, faces, label, uv, textures, half, height):

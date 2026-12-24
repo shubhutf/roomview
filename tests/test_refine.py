@@ -5,7 +5,8 @@ import numpy as np
 
 from tests import synthetic
 from roomview.layout import find_layout
-from roomview.refine import refine
+from roomview.refine import _slide_home, refine
+from roomview.settle import _ceiling_edges
 
 TRUE = np.array([synthetic.WIDTH, synthetic.HEIGHT, synthetic.DEPTH])
 
@@ -30,7 +31,7 @@ def _paint(rec, scale=4):
     return out
 
 
-def test_misplaced_cameras_are_brought_together():
+def _painted_room():
     good = synthetic.make_room(n=20)
     # Undo the arbitrary world so the pattern can be painted in room coordinates.
     a = 0.7
@@ -40,12 +41,33 @@ def test_misplaced_cameras_are_brought_together():
     c2w[:, :3, :3] = turn.T @ c2w[:, :3, :3]
     good = dataclasses.replace(good, c2w=c2w)
     good.images = _paint(good)
+    return good
 
+
+def test_a_photo_that_is_metres_and_70_degrees_off_is_placed_again():
+    good = _painted_room()
+    bad, depth = good.c2w.copy(), good.depth.copy()
+    bad[9, :3, :3] = bad[9, :3, :3] @ cv2.Rodrigues(np.array([0, 0, np.radians(70)]))[0]
+    bad[9, :3, 3] += [0.9, 0.7, 0.4]
+    depth[9] *= 0.7                                      # and it thinks everything is close
+    fixed, stretch, report = refine(dataclasses.replace(good, c2w=bad, depth=depth))
+    assert report["placed_again"] == 1
+    move = lambda T, i: np.linalg.inv(T[0]) @ T[i]       # compared with the first camera
+    a, b = move(fixed.c2w, 9), move(good.c2w, 9)
+    assert np.linalg.norm(a[:3, 3] - b[:3, 3]) < 0.05
+    assert np.degrees(np.linalg.norm(cv2.Rodrigues(a[:3, :3].T @ b[:3, :3])[0])) < 1
+    assert abs(np.exp(stretch[9]) * 0.7 - 1) < 0.03
+
+
+def test_misplaced_cameras_are_brought_together():
+    good = _painted_room()
+    c2w = good.c2w
     rng = np.random.default_rng(3)
     bad, stretch = c2w.copy(), np.exp(0.03 * rng.standard_normal(20))
     for i in range(1, 20):
         bad[i, :3, :3] = cv2.Rodrigues(rng.standard_normal(3) * 0.04)[0] @ bad[i, :3, :3]
         bad[i, :3, 3] += rng.standard_normal(3) * 0.06
+    bad[10, :3, 3] += [1.3, 0, 0.8]                     # one camera is metres away from the rest
     K = good.K.copy()                                   # and a lens guess that is off both ways
     K[:, 0, 0] *= 0.92
     K[:, 1, 1] *= 1.12
@@ -63,6 +85,9 @@ def test_misplaced_cameras_are_brought_together():
         (fixed.c2w[0, :3, :3].T @ fixed.c2w[i, :3, :3]).T
         @ (c2w[0, :3, :3].T @ c2w[i, :3, :3]))[0])) for i in range(20)]
     assert np.median(turns) < 0.5
+    steps = np.linalg.norm(np.diff(fixed.c2w[:, :3, 3], axis=0), axis=1)
+    true = np.linalg.norm(np.diff(c2w[:, :3, 3], axis=0), axis=1)
+    assert np.abs(steps - true).max() < 0.15                        # and it is back in line
 
 
 def test_a_video_without_detail_is_left_alone():
@@ -71,3 +96,22 @@ def test_a_video_without_detail_is_left_alone():
     out, stretch, _ = refine(rec)
     assert np.array_equal(out.c2w, rec.c2w) and np.array_equal(out.depth, rec.depth)
     assert not stretch.any()
+
+
+def test_a_loose_group_slides_back_along_the_ceiling():
+    good = _painted_room()
+    lay = find_layout(good)
+    edges = _ceiling_edges(good, lay)
+    loose = [i for i in edges if i + 1 in edges][:1]
+    loose += [loose[0] + 1]                              # two photos that follow each other
+    away = lay.R.T @ [0.6, 0, 0.3]
+    bad = good.c2w.copy()
+    bad[loose, :3, 3] += away
+    group = np.full(20, next(i for i in range(20) if i not in loose))
+    group[loose] = loose[0]
+    found = _slide_home(dataclasses.replace(good, c2w=bad), None, group)
+    assert sorted(found) == loose
+    for i in loose:
+        assert np.linalg.norm(found[i][0][:3, 3] - good.c2w[i, :3, 3]) < 0.1
+    # Photos that are where they belong are not touched.
+    assert _slide_home(good, None, group) == {}

@@ -87,7 +87,8 @@ def _run(name: str, small: list[np.ndarray]) -> dict:
     return {k: v[0].float().cpu().numpy() for k, v in out.items() if torch.is_tensor(v)}
 
 
-def reconstruct(images: list[np.ndarray], progress=lambda msg, frac: None) -> Reconstruction:
+def reconstruct(images: list[np.ndarray], progress=lambda msg, frac: None,
+                follow=None) -> Reconstruction:
     small = [_prepare(im, config.PROCESS_RES) for im in images]
     progress("Working out where the camera was", 0.1)
     out = _run(config.POSE_MODEL, small)
@@ -111,7 +112,7 @@ def reconstruct(images: list[np.ndarray], progress=lambda msg, frac: None) -> Re
     rec = Reconstruction(images, depth * scale, conf, K, c2w, ratios / scale)
 
     from .refine import refine                           # it needs this module's classes
-    rec, stretch, report = refine(rec, lambda m, f: progress(m, 0.7 + 0.3 * f))
+    rec, stretch, report = refine(rec, lambda m, f: progress(m, 0.7 + 0.3 * f), follow)
     print("frame alignment:", {k: round(v, 2) for k, v in report.items()}, flush=True)
     # Frames and zoom changed a little, so ask the same metric estimates again.
     zoom = (rec.K[pick, 0, 0] + rec.K[pick, 1, 1]) / (K[pick, 0, 0] + K[pick, 1, 1])

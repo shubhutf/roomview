@@ -97,7 +97,9 @@ function loadGlb() {
     g.setIndex(new THREE.BufferAttribute(arr(p.indices, Uint32Array), 1));
     const tex = doc.textures[doc.materials[p.material].pbrMetallicRoughness.baseColorTexture.index];
     const url = URL.createObjectURL(new Blob([bytes(doc.images[tex.source].bufferView)], { type: "image/jpeg" }));
-    const mat = new THREE.MeshBasicMaterial({ color: 0xd8d8d2 });
+    const shaded = p.attributes.COLOR_0 !== undefined;      // evens out brightness between photos
+    if (shaded) g.setAttribute("color", new THREE.BufferAttribute(arr(p.attributes.COLOR_0, Float32Array), 3));
+    const mat = new THREE.MeshBasicMaterial({ color: 0xd8d8d2, vertexColors: shaded });
     new THREE.TextureLoader().load(url, (t) => {
       t.flipY = false;
       t.colorSpace = THREE.SRGBColorSpace;
@@ -651,7 +653,11 @@ function details() {
   if (room.references.length) {
     add("p", "quiet", "Checked against things of known size in the video:");
     const ul = add("ul", "quiet");
-    room.references.forEach((r) => ul.append(el("li", "", `${r.object}: should be ${ftIn(r.known_ft / FT)}, came out as ${ftIn(r.got_ft / FT)}${r.used ? "" : " (not used, it disagreed with the others)"}`)));
+    const taped = room.references.some((r) => r.tape);
+    const why = taped ? " (only a check, the tape decides)" : " (not used, it disagreed with the others)";
+    room.references.forEach((r) => ul.append(el("li", "", r.tape
+      ? `${r.object}: ${ftIn(r.known_ft / FT)}, set from the tape`
+      : `${r.object}: should be ${ftIn(r.known_ft / FT)}, came out as ${ftIn(r.got_ft / FT)}${r.used ? "" : why}`)));
   } else add("p", "quiet", "No object of known size was used to check the scale, so treat these as estimates.");
   add("p", "quiet", `The video showed ${room.seen_pct}% of the room's surfaces. Striped areas were not filmed.`);
   if (room.visit_checks.length) {

@@ -74,7 +74,7 @@ def check(room: str, data: Path, results: Path) -> dict:
     at = [min(round(t * FPS) * 10, len(traj) - 1) for t in r.times]
     R, s, miss = align(r.rec.c2w[:, :3, 3], traj[at, :3, 3])
     truth, cands = true_room(data / room, r.lay.R @ R.T, traj[at, :3, 3])
-    got = r.lay.size
+    got = r.lay.size * r.stretch() / r.scale()[0]            # with the app's own height correction
     best = np.exp(np.log(truth / got).mean())
     return {"room": room, "true_ft": (truth * M_TO_FT).round(1).tolist(),
             "got_ft": (got * M_TO_FT).round(1).tolist(),

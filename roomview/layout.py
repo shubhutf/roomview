@@ -19,6 +19,7 @@ SIDES = {
     "floor": (1, +1), "ceiling": (1, -1),
 }
 VOXEL = 0.04
+RECESS = 0.25              # surfaces of one wall can sit this far apart, metres
 
 
 @dataclass
@@ -37,10 +38,15 @@ class Layout:
     chosen: dict[str, int | None]                   # index into candidates, None = not seen
     fallback: dict[str, float]                      # used when a side was not seen
     notes: list[str] = field(default_factory=list)
+    steps: dict[str, list[float]] = field(default_factory=dict)     # real second layers of a wall
 
     def offset(self, side: str) -> float:
         i = self.chosen[side]
         return self.fallback[side] if i is None else self.candidates[side][i].offset
+
+    def sheets(self, side: str) -> list[float]:
+        """The wall itself, and big parts of it that are set back or stand out a little."""
+        return [self.offset(side)] + getattr(self, "steps", {}).get(side, [])
 
     @property
     def lo(self) -> np.ndarray:
@@ -227,4 +233,37 @@ def find_layout(rec: Reconstruction) -> Layout:
         fallback[side] = float(np.percentile(P[:, axis], 1 if sign > 0 else 99))
     notes = [f"The {s} was not clearly filmed, so its position is a guess."
              for s in SIDES if chosen[s] is None]
-    return Layout(R, cands, chosen, fallback, notes)
+    lay = Layout(R, cands, chosen, fallback, notes)
+    lay.steps = _steps(rec, lay)
+    for side, near in lay.steps.items():
+        # A window is often set back into its wall. If more of the wall stands a little further
+        # in, that part is the wall and the outermost one is only the recess.
+        k = max((k for k, c in enumerate(cands[side]) if c.offset in [lay.offset(side), *near]),
+                key=lambda k: cands[side][k].area)
+        if k != lay.chosen[side]:
+            lay.steps[side] = [x for x in [lay.offset(side), *near] if x != cands[side][k].offset]
+            lay.chosen[side] = k
+    return lay
+
+
+def _steps(rec, lay, least=0.03) -> dict[str, list[float]]:
+    """Which walls really have two layers. A real step shows both depths within one frame;
+    if each frame shows only one of them, some frames are simply placed wrong."""
+    maybe = {}
+    for side, cands in lay.candidates.items():
+        at, best = lay.offset(side), max((c.area for c in cands), default=0)
+        near = [c.offset for c in cands
+                if 0.1 < abs(c.offset - at) < RECESS and c.area > 0.3 * best]
+        if near:
+            maybe[side] = near
+    both = {(s, k): 0 for s, near in maybe.items() for k in near}
+    for i in range(len(rec.depth) if maybe else 0):
+        P, N, ok = surface(rec, i)
+        P, N = P @ lay.R.T, N @ lay.R.T
+        for side, near in maybe.items():
+            axis, sign = SIDES[side]
+            facing = ok & (N[..., axis] * sign > 0.9)
+            on = lambda x: (facing & (np.abs(P[..., axis] - x) < 0.05)).mean() > least
+            for k in near:
+                both[side, k] += on(k) and on(lay.offset(side))
+    return {s: [k for k in near if both[s, k] >= 2] for s, near in maybe.items()}

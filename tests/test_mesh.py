@@ -45,3 +45,24 @@ def test_a_tilted_fan_is_levelled_and_kept_whole():
 def test_narrow_things_that_are_not_fans_are_left_alone():
     depth, _ = _fan()
     assert _fans(depth[None], K[None], UP[None], 6.0) == []          # too low: a table, say
+
+
+def test_blades_that_melt_into_the_ceiling_are_taken_from_the_photo():
+    depth, fan = _fan()
+    v, u = np.mgrid[:H, :W]
+    motor = np.hypot(u + 0.5 - W / 2, v + 0.5 - H / 2) < 0.10 / 1.4 * F
+    photo = np.full((H, W, 3), (190, 180, 200), np.uint8)
+    photo += np.random.default_rng(0).integers(0, 6, photo.shape, dtype=np.uint8)
+    photo[fan | motor] = (40, 30, 30)
+    pale = fan & (v > H / 2 + 45) & (np.abs(u - W / 2) < 40)          # one blade shines
+    photo[pale] = (188, 180, 199)
+    flat = np.where(motor, 1.4, 1.8)                                  # only the motor has depth
+    assert _fans(flat[None], K[None], UP[None], 3.0) == []
+    (found,) = _fans(flat[None], K[None], UP[None], 3.0, [photo])
+    got = np.zeros((H, W), bool)
+    got[found["v"], found["u"]] = True
+    assert (got & fan).sum() > 0.9 * fan.sum() and (got & pale).sum() > 0.8 * pale.sum()
+    assert (got & ~fan & ~motor).sum() < 0.1 * fan.sum()
+    # A lamp of the same size has no blades, so nothing is made up.
+    lamp = np.where(motor[..., None], 40, 190).astype(np.uint8).repeat(3, -1)
+    assert _fans(flat[None], K[None], UP[None], 3.0, [lamp]) == []

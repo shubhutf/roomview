@@ -166,3 +166,14 @@ def test_marking_from_two_frames_joins_the_boxes(room):
     assert np.allclose(room.found.items[0].size, [1.8, 1.1, 0], atol=0.01)
     room.mark("window", "Window", 0, 1, 1, 50, 50)               # same frame again: no change
     assert np.allclose(room.found.items[0].size, [1.8, 1.1, 0], atol=0.01)
+
+
+def test_a_window_filmed_from_outside_the_doorway_is_on_the_far_wall():
+    rec = make_room()
+    lay = find_layout(rec)
+    c2r = room_cameras(rec, lay)
+    i = int(np.argmin(c2r[:, 2, 2]))                     # the frame that looks most at the far wall
+    rec.c2w[i, :3, 3] += lay.R.T @ [0, 0, lay.size[2] / 2 + 0.3 - c2r[i, 2, 3]]
+    H, W = rec.images[i].shape[:2]
+    box = 0.45 * W, 0.45 * H, 0.55 * W, 0.55 * H
+    assert RoomTools(rec, lay).mark("window", "Window", i, *box)["wall"] == "far"

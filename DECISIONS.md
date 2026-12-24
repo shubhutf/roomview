@@ -16,19 +16,19 @@ The renter in Delhi, not the owner uploading the video. Their question is not "w
 |---|---|---|
 | Ask Claude to estimate sizes from frames | An afternoon's work | The numbers are guesses, and there is no real 3D room |
 | Stitch a 360° panorama | Swiping looks great | No depth, so nothing can be measured |
-| Gaussian splatting | The most realistic result | Needs a strong graphics card, has no real-world scale, and is hard to measure in |
+| Gaussian splatting (tried, see section 12) | The most realistic close to where the camera was | Smears and torn pieces elsewhere, no real-world scale, and hard to measure in |
 | Phone LiDAR | Accurate | Only some iPhones have it, and the brief is one ordinary video |
 | **Depth network + geometry + Claude for scale** | Runs on a laptop, walls are real planes, every number can be traced | Less pretty than splatting, small holes behind furniture |
 
-**Result:** proportions within 1% in four of six scanned test rooms and within 3% in the other two, on a laptop with no graphics card.
+**Result:** proportions within 1% in five of six scanned test rooms and within 2.3% in the other, on a laptop with no graphics card.
 
-Splatting could later sit on top of this for looks, on a free Kaggle GPU for example, with sizes still coming from here.
+Splatting could later sit on top of this for looks, with sizes still coming from here.
 
 ## 3. What Claude does, and what it does not
 
 **Geometry measures, Claude judges.** Claude is good at "that is a floor tile, those are usually 2 ft" and unreliable at "that wall is 11 ft". So it only gets tools: point at two ends of a known object, pick another wall, mark a window. It never types a room size.
 
-**Result:** the depth network alone made rooms up to 13% too small. One known object, picked outside the app, brought the worst room to 3%. See [eval/RESULTS.md](eval/RESULTS.md).
+**Result:** the depth network alone made rooms up to 15% too small. One known object, picked outside the app, brought the worst room to 3%. See [eval/RESULTS.md](eval/RESULTS.md).
 
 ## 4. When the rulers disagree
 
@@ -48,11 +48,19 @@ Depth Anything 3, the Base and Metric-Large versions. Both are Apache 2.0, so a 
 
 It worked on clean test videos and fell apart on the first real phone video: three copies of the same wall. Options were a better (non-commercial) network, a classic tool such as COLMAP (another program to install, and it struggles with blank walls), or correcting what we have. We correct: match details between frames, move the cameras until they agree, then line up the flat walls, and solve one zoom for the whole video.
 
-**Result:** mismatch between frames went from 44 pixels to 1 on the phone video. The cost is about a minute more, and one test room got slightly worse (shape error from under 1% to 2%).
+**Result:** mismatch between frames went from 44 pixels to 1 on the phone video. The cost is about two minutes more, and one test room got slightly worse (shape error from under 1% to 2.3%).
+
+The frames are also chosen with this in mind: up to 48, by how far the camera moved, so that neighbours always overlap. Neighbours are lined up first, helped by details followed through the video between them, and only then frames that are far apart. Without that order, repeating patterns such as the ceiling border and the wallpaper pulled the wrong photos together. Last, each photo is laid flat on the wall it shows and matched again there, which links photos taken from very different angles.
+
+Close-ups of a plain ceiling share almost no details with other photos, so nothing holds them in place. In the second real room six of them ended up in the wrong spot. Such a photo is now placed again from the 3D points of one that is placed well, and a small loose group may slide along the ceiling until its border lines fit. Both need clear agreement, or nothing is moved.
+
+One thing is left. The depth network bends each photo slightly, so no camera position makes both its walls and its ceiling fit. For the *picture* only, each photo may slide up to a few centimetres along a wall until it meets its neighbours. Sizes are never taken from that step.
+
+The same disagreement does tell something about the ceiling height: if the ceiling is assumed too far up, two photos taken 3 m apart put the same rosette in two places. When enough photos agree on a better height, the measurement uses it. In the first real bedroom that cut the height error from 8% to 4%. In the second it did harm in the blind test: 2.3% too low instead of 0.7% too high. It stays, because it helped more than it hurt, but two rooms are too few to be sure. In rooms where the photos do not clearly say so, nothing is changed.
 
 ## 8. Ceiling fans get their own treatment
 
-Averaging all frames makes walls smooth, but it tore the fan in a real bedroom to pieces: its blades are thinner than the 3 cm grid. Nearly every Indian room has a fan, so it is now taken from the one frame that saw it best and laid level, as fans are. Other thin things, such as table legs, could be handled the same way, but that is not proven yet, so they are left as they were.
+Averaging all frames makes walls smooth, but it tore the fan in a real bedroom to pieces: its blades are thinner than the 3 cm grid. Nearly every Indian room has a fan, so it is now taken from the one frame that saw it best and laid level, as fans are. The ceiling behind it is painted from photos where the fan is not in the way; a spot it hides in every photo gets the colour of the ceiling beside it. If the depth shows only the motor, as in the second room, the blades are cut out of the photo by their colour. Other thin things, such as table legs, could be handled the same way, but that is not proven yet, so they are left as they were.
 
 ## 9. Claude through the Messages API, on our own server
 
@@ -65,6 +73,25 @@ Not an app and not an account. A link or a file that opens in any phone browser,
 ## 11. Do not make things up
 
 Parts that were not filmed are striped, not filled in. A bed that fits by less than our own error says "too close to be sure". A renter who travels because of a wrong number will not trust the next listing.
+
+## 12. Gaussian splatting: tried, not used
+
+It gives the most realistic views, so it was trained on the same bedroom video to see for ourselves, with [Brush](https://github.com/ArthurBrussee/brush), which runs on an ordinary laptop chip. It used the camera positions from section 7. 42 frames were used for training and 6 were kept back as a test.
+
+- **Good:** floor, doors and wallpaper are very sharp close to where the phone was.
+- **Bad:** grey smears and torn pieces wherever the phone moved quickly or looked only once: across the ceiling, on a plain wall, near the entrance. The 6 test views scored 9 to 22 dB, 17 on average. A good splat of a room usually scores above 25.
+- **Size:** 46 MB, against about 12 MB for our whole page, which is a lot on mobile data.
+- **Feet:** none by itself. It has no walls, only a cloud of coloured blobs, so sizes would still have to come from our geometry.
+
+One slow walk with the camera seeing everything twice would suit it better, but owners will not film like that. A smear is also worse here than a rough edge: a renter cannot tell whether it is damp on the wall or a fault in the model. The test used an earlier version of our camera positions, so a new try would do somewhat better.
+
+## 13. Claude checks the finished room
+
+The first full rooms had faults that anyone sees at a glance: two fans where there is one, a wardrobe in pieces. The geometry code cannot know that is wrong. Claude can.
+
+So after the room is built, it is drawn from the same spots as the photos, and Claude gets pairs of pictures: photo left, model right. It can order four repairs: take the fan from one named photo, make a boxy thing such as a wardrobe one clean box, leave out a bad photo, or paint from a better one. The room is rebuilt and checked again, at most 4 times.
+
+**Claude proposes, a measurement decides.** After every round the drawn room is compared with all photos, and a repair that does not make it at least 0.3% better is undone. A box is refused if the photos show empty space where it would stand, because a tidy wardrobe that is not there would be worse than a broken one. If anything fails, the last checked room is used.
 
 ## What I would do next
 

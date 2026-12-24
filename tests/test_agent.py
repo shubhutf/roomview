@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import anthropic
 import pytest
 
-from roomview.agent import run_agent
+from roomview.agent import inspector, run_agent
 from roomview.config import M_TO_FT
 from roomview.layout import find_layout
 from roomview.tools import RoomTools
@@ -91,3 +91,21 @@ def test_agent_corrects_scale_and_writes_up(fake_api):
     assert any(c["type"] == "image" for c in results(seen[1])[1]["content"])
     # A bad call returns a message Claude can act on instead of crashing the run.
     assert "frame must be" in json.dumps(results(seen[3])[0]["content"])
+
+
+def test_claude_checks_the_finished_room(fake_api):
+    client, seen, script = fake_api
+    rec = make_room()
+    room = RoomTools(rec, find_layout(rec))
+    script += [[("view_frame", {"frame": 2})],
+               [("leave_out", {"frame": 3}), ("keep_fan", {"frame": 0})], []]
+    usage = {}
+    inspector(client=client, usage=usage)([rec.images[0]] * 3, ["Round 1: worse, so undone."], room)
+
+    assert room.repairs.drop == [3] and usage["turns"] == 3
+    first = seen[0]["messages"][0]["content"]
+    assert sum(b["type"] == "image" for b in first) == 3
+    assert "worse, so undone" in first[0]["text"]
+    assert {t["name"] for t in seen[0]["tools"]} == {"view_frame", "keep_fan", "square_up",
+                                                     "leave_out", "paint_from"}
+    assert "no whole ceiling fan" in json.dumps(results(seen[2])[1]["content"])

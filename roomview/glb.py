@@ -33,6 +33,11 @@ def write_glb(mesh: RoomMesh, scale: float, jpeg_quality: int = 82) -> bytes:
         used, idx = np.unique(corner, return_inverse=True)   # one uv per vertex per frame
         uv = np.zeros((len(used), 2), np.float32)
         uv[idx.ravel()] = mesh.uv[m].reshape(-1, 2)
+        extra = {}
+        if mesh.shade is not None:                       # viewers multiply in linear light
+            shade = np.ones((len(used), 3), np.float32)
+            shade[idx.ravel()] = mesh.shade[m].reshape(-1, 3) ** 2.2
+            extra["COLOR_0"] = accessor(shade, 5126, "VEC3", 34962)
         pos = (mesh.verts[used] * scale).astype(np.float32)
         ok, jpg = cv2.imencode(".jpg", mesh.textures[i][:, :, ::-1],
                                [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
@@ -45,7 +50,7 @@ def write_glb(mesh: RoomMesh, scale: float, jpeg_quality: int = 82) -> bytes:
             "attributes": {
                 "POSITION": accessor(pos, 5126, "VEC3", 34962, min=pos.min(0).tolist(),
                                      max=pos.max(0).tolist()),
-                "TEXCOORD_0": accessor(uv, 5126, "VEC2", 34962)},
+                "TEXCOORD_0": accessor(uv, 5126, "VEC2", 34962), **extra},
             "indices": accessor(idx.ravel().astype(np.uint32), 5125, "SCALAR", 34963),
             "material": len(materials) - 1})
     doc = {"asset": {"version": "2.0", "generator": "roomview"}, "scene": 0,

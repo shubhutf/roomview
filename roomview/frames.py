@@ -3,7 +3,7 @@
 Even spacing in *time* wastes frames where the person stood still and leaves gaps where
 they turned quickly, so frames are spaced by how far the picture moved instead.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -17,6 +17,9 @@ class Frame:
     time_s: float
     sharpness: float
     image: np.ndarray  # RGB uint8
+    # Details followed through the video to the next chosen frame: x, y here and x, y there,
+    # as fractions of the picture. They tie frames together where a wall is almost blank.
+    follow: np.ndarray = field(default_factory=lambda: np.zeros((0, 4), np.float32))
 
 
 def _shrink(img: np.ndarray, long_side: int) -> np.ndarray:
@@ -69,22 +72,60 @@ def extract_frames(video: str | Path, max_frames: int = 0, scan_fps: float = 8.0
     if len(ids) < 4:
         raise ValueError("This video is too short. Film at least 10 seconds of the room.")
 
-    max_frames = max_frames or int(np.clip(i / fps / 2.5, 24, 32))
-    keep = _choose(np.array(sharp), np.array(motion), max_frames)
+    sharp, motion = np.array(sharp), np.array(motion)
+    keep = _choose(sharp, motion, max_frames or _enough(motion))
     wanted = {ids[k]: k for k in keep}
 
     # Pass 2: decode only the chosen frames at texture resolution.
     cap, turn = _open(video)
-    out, i, last = [], 0, max(wanted)
+    out, i, last, trail = [], 0, max(wanted), None
+    often = max(1, round(fps / 20))
     while i <= last and cap.grab():
-        if i in wanted:
+        if i in wanted or i % often == 0:
             ok, bgr = cap.retrieve()
             if ok:
-                rgb = _upright(cv2.cvtColor(_shrink(bgr, TEXTURE_LONG_SIDE), cv2.COLOR_BGR2RGB), turn)
-                out.append(Frame(i / fps, float(sharp[wanted[i]]), rgb))
+                grey = _upright(cv2.cvtColor(_shrink(bgr, 640), cv2.COLOR_BGR2GRAY), turn)
+                if trail:
+                    trail.to(grey)
+                if i in wanted:
+                    rgb = _upright(cv2.cvtColor(_shrink(bgr, TEXTURE_LONG_SIDE),
+                                                cv2.COLOR_BGR2RGB), turn)
+                    if trail and out:
+                        out[-1].follow = trail.result()
+                    out.append(Frame(i / fps, float(sharp[wanted[i]]), rgb))
+                    trail = _Trail(grey)
         i += 1
     cap.release()
     return out
+
+
+class _Trail:
+    """Follows small details of one picture through the video."""
+
+    def __init__(self, grey):
+        self.clahe = cv2.createCLAHE(3.0, (8, 8))        # brings out tile joints and plaster
+        self.last = self.clahe.apply(grey)
+        pts = cv2.goodFeaturesToTrack(self.last, 1200, 0.003, 7)
+        self.start = np.zeros((0, 2), np.float32) if pts is None else pts.reshape(-1, 2)
+        self.now = self.start.copy()
+
+    def to(self, grey):
+        grey = self.clahe.apply(grey)
+        if len(self.now):
+            look = dict(winSize=(21, 21), maxLevel=3)
+            there, a, _ = cv2.calcOpticalFlowPyrLK(self.last, grey, self.now[:, None], None, **look)
+            back, b, _ = cv2.calcOpticalFlowPyrLK(grey, self.last, there, None, **look)
+            h, w = grey.shape
+            there, back = there.reshape(-1, 2), back.reshape(-1, 2)
+            ok = (a.ravel() == 1) & (b.ravel() == 1)
+            ok &= np.linalg.norm(back - self.now, axis=1) < 0.7      # the way back must agree
+            ok &= ((there > 8) & (there < [w - 8, h - 8])).all(1)
+            self.start, self.now = self.start[ok], there[ok]
+        self.last = grey
+
+    def result(self) -> np.ndarray:
+        h, w = self.last.shape
+        return np.concatenate([self.start / [w, h], self.now / [w, h]], 1).astype(np.float32)
 
 
 def _motion(a: np.ndarray, b: np.ndarray) -> float:
@@ -99,6 +140,11 @@ def _motion(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.median(np.linalg.norm((nxt - pts)[ok], axis=-1)) / a.shape[1])
 
 
+def _enough(motion: np.ndarray, step=0.42) -> int:
+    """So many frames that neighbours share more than half of the picture."""
+    return int(np.clip(np.ceil(motion.sum() / step), 24, 48))
+
+
 def _choose(sharp: np.ndarray, motion: np.ndarray, n: int) -> list[int]:
     if len(sharp) <= n:
         return list(range(len(sharp)))
@@ -107,7 +153,12 @@ def _choose(sharp: np.ndarray, motion: np.ndarray, n: int) -> list[int]:
     edges = np.linspace(path[0], path[-1], n + 1)
     keep = []
     for lo, hi in zip(edges[:-1], edges[1:]):
-        idx = np.where((path >= lo) & (path <= hi))[0]
+        # Only the middle half of each step, or two picks could end up almost two steps apart
+        # and share nothing.
+        mid, reach = (lo + hi) / 2, (hi - lo) / 4
+        idx = np.where(np.abs(path - mid) <= reach)[0]
+        if not len(idx):
+            idx = np.array([np.argmin(np.abs(path - mid))])
         idx = idx[idx > keep[-1]] if keep else idx
         if len(idx):
             keep.append(int(idx[np.argmax(sharp[idx])]))

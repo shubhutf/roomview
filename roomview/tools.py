@@ -11,8 +11,9 @@ import numpy as np
 
 from .config import M_TO_FT
 from .layout import SIDES, Layout
-from .mesh import room_cameras
+from .mesh import _fans, room_cameras
 from .reconstruct import Reconstruction
+from .repair import Repairs, seen_through
 
 # From six scanned rooms and one phone video, see eval/RESULTS.md.
 NETWORK_SIGMA = 0.10        # typical error of the depth network's own scale
@@ -73,6 +74,7 @@ class RoomTools:
     def __init__(self, rec: Reconstruction, lay: Layout):
         self.rec, self.lay = rec, lay
         self.found = Findings()
+        self.repairs = Repairs()
 
     # ---- scale ---------------------------------------------------------------------------
     def network_sigma(self) -> float:
@@ -126,6 +128,9 @@ class RoomTools:
         """Correction for width, height and length. The same for all three, except that a
         side measured by tape gets exactly the taped size."""
         out = np.full(3, self.scale()[0])
+        ceiling, fix = getattr(self, "height_fix", (None, 1.0))      # see settle.height_fix
+        if ceiling is not None and ceiling == self.lay.chosen["ceiling"]:
+            out[1] *= fix
         for r in self.found.references:
             if r.source == "host" and r.axis is not None:
                 out[r.axis] = r.factor
@@ -298,7 +303,7 @@ class RoomTools:
             self.lay.chosen[side] = old
             raise ToolError("that would make the room thinner than 80 cm")
         self.found.log.append(f"Moved the {side} surface from {old} to {candidate}: {reason}")
-        s = self.scale()[0] * M_TO_FT
+        s = self.stretch() * M_TO_FT
         return dict(zip(("width_ft", "height_ft", "depth_ft"), (self.lay.size * s).round(2)
                         .tolist()))
 
@@ -342,7 +347,9 @@ class RoomTools:
         w, height, d = self.lay.size
         best = None
         for side, (axis, at) in walls.items():
-            if abs(ray[axis]) < 1e-6:
+            # A wall is seen from inside only. A video that starts in the doorway looks through
+            # the door wall first, from behind.
+            if ray[axis] * at < 1e-6:
                 continue
             t = (at - o[axis]) / ray[axis]
             p = o + ray * t
@@ -389,6 +396,67 @@ class RoomTools:
         if lo[1] < 0.45:                                 # stands on the floor
             lo[1] = 0.0
         return lo, hi
+
+    # ---- repairs, chosen after looking at the finished room --------------------------------
+    def keep_fan(self, frame: int) -> dict:
+        self._cam(frame)
+        size = {}
+        for p in _fans(self.rec.depth, self.rec.K, room_cameras(self.rec, self.lay),
+                       self.lay.size[1], self.rec.images):
+            size[p["i"]] = size.get(p["i"], 0) + len(p["u"])
+        if frame not in size:
+            raise ToolError(f"no whole ceiling fan found in frame {frame}; frames with one: "
+                            f"{sorted(size) or 'none'}")
+        self.repairs.fan = frame
+        return {"fan_from_frame": frame, "other_frames_with_it": sorted(set(size) - {frame})}
+
+    def square_up(self, label: str, frame: int, x1, y1, x2, y2, touches: list[str]) -> dict:
+        lo, hi = self._object_box(frame, min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+        item = next((i for i in self.found.items if i.label == label), None)
+        if item and item.kind == "object":               # seen from more sides already
+            c, z = np.array(item.centre), np.array(item.size)
+            lo, hi = np.minimum(lo, c - z / 2), np.maximum(hi, c + z / 2)
+        w, h, d = self.lay.size
+        for side in touches:
+            if side not in ("left", "right", "far", "door"):
+                raise ToolError("touches must be from left, right, far, door")
+            axis = SIDES[side][0]
+            at = {"left": -w / 2, "right": w / 2, "far": -d / 2, "door": d / 2}[side]
+            if at < 0:
+                lo[axis] = at
+            else:
+                hi[axis] = at
+        lo = np.maximum(lo, [-w / 2, 0, -d / 2])
+        hi = np.minimum(hi, [w / 2, h, d / 2])
+        size = hi - lo
+        if size.min() < 0.1 or size[0] * size[2] > 0.4 * w * d:
+            raise ToolError("that box is too thin or fills too much of the room; box only the "
+                            "object, or use another frame")
+        through = seen_through(self.rec, room_cameras(self.rec, self.lay), lo, hi)
+        if through > 0.25:
+            raise ToolError(f"{through:.0%} of the views into that box see what is behind it, so it "
+                            "is not solid there; check the edges and the walls it touches")
+        self.repairs.boxes = {**self.repairs.boxes, label: (lo.tolist(), hi.tolist())}
+        f = size * self.stretch() * M_TO_FT
+        return {"left_to_right": feet(f[0]), "height": feet(f[1]), "door_to_far": feet(f[2])}
+
+    def leave_out(self, frame: int) -> dict:
+        self._cam(frame)
+        drop = sorted({*self.repairs.drop, frame})
+        if len(drop) > len(self.rec.images) // 6:
+            raise ToolError("too many frames left out already; use another repair")
+        self.repairs.drop = drop
+        return {"left_out": drop}
+
+    def paint_from(self, frame: int, x1, y1, x2, y2) -> dict:
+        self._cam(frame)
+        H, W = self.rec.images[frame].shape[:2]
+        x1, x2 = sorted(float(np.clip(x / W, 0, 1)) for x in (x1, x2))
+        y1, y2 = sorted(float(np.clip(y / H, 0, 1)) for y in (y1, y2))
+        if (x2 - x1) * (y2 - y1) < 0.01:
+            raise ToolError("that area is too small")
+        self.repairs.paint = [*self.repairs.paint, (frame, x1, y1, x2, y2)]
+        return {"painted_from": frame}
 
     def finish(self, room_type: str, summary: str, visit_checks: list[str]) -> dict:
         self.found.room_type = room_type

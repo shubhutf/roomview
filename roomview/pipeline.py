@@ -13,6 +13,8 @@ from .frames import extract_frames
 from .glb import write_glb
 from .layout import SIDES, find_layout
 from .mesh import RoomMesh, build_mesh, room_cameras
+from .repair import repair_loop
+from .settle import height_fix, settle
 from .tools import RoomTools
 
 WEB = config.ROOT / "web"
@@ -25,9 +27,11 @@ def analyse(video, job: Path, say=lambda msg, frac=None: None) -> RoomTools:
     say("Picking the sharpest frames", 0.03)
     frames = extract_frames(video, config.MAX_FRAMES)
     from .reconstruct import reconstruct              # imports torch, so only when needed
-    rec = reconstruct([f.image for f in frames], lambda m, f: say(m, 0.05 + 0.5 * f))
+    rec = reconstruct([f.image for f in frames], lambda m, f: say(m, 0.05 + 0.5 * f),
+                      follow=[f.follow for f in frames])
     say("Finding the walls, floor and ceiling", 0.56)
     room = RoomTools(rec, find_layout(rec))
+    room.height_fix = (room.lay.chosen["ceiling"], height_fix(rec, room.lay))
     room.sharpness = [f.sharpness for f in frames]
     room.times = [f.time_s for f in frames]
     save(room, job)
@@ -42,10 +46,18 @@ def load(job: Path) -> RoomTools:
     return pickle.loads((job / "session.pkl").read_bytes())   # our own file, never an upload
 
 
-def render(room: RoomTools, job: Path, say=lambda msg, frac=None: None) -> dict:
+def build(room: RoomTools, repairs=None, say=lambda msg, frac=None: None) -> RoomMesh:
+    planes = {side: room.lay.offset(side) for side in SIDES}
+    if getattr(room, "settled", None) is None or room.settled_on != planes:
+        say("Fitting the photos together on the walls", 0.79)
+        room.settled, room.settled_on = settle(room.rec, room.lay), planes
+    return build_mesh(room.rec, room.lay, getattr(room, "sharpness", None),
+                      lambda m, f: say(m, 0.8 + 0.17 * f), repairs, room.settled)
+
+
+def render(room: RoomTools, job: Path, say=lambda msg, frac=None: None, mesh=None) -> dict:
     """Mesh, textures and the self-contained viewer file."""
-    mesh = build_mesh(room.rec, room.lay, getattr(room, "sharpness", None),
-                      lambda m, f: say(m, 0.8 + 0.17 * f))
+    mesh = mesh or build(room, getattr(room, "repairs", None), say)
     mesh.verts = mesh.verts * room.stretch()             # real metres from here on
     data = describe(room, mesh)
     glb = write_glb(mesh, 1.0)
@@ -73,10 +85,15 @@ def process(video, job: Path, known: dict | None = None, use_agent: bool = True,
             say("Claude could not finish, using the 3D model's own scale", 0.79)
     elif use_agent:
         problem = "No ANTHROPIC_API_KEY set"
+    mesh, checks = None, []
+    if usage and config.REPAIR_ROUNDS:
+        mesh, checks = repair_loop(room, lambda r: build(room, r),
+                                   agent.inspector(lambda m: say(m, 0.85), usage=usage),
+                                   lambda m: say(m, 0.85), config.REPAIR_ROUNDS)
     save(room, job)
-    data = render(room, job, say)
+    data = render(room, job, say, mesh)
     data["run"] = {"seconds": round(time.time() - t0), "agent": room.found.agent,
-                   "agent_problem": problem, "usage": usage}
+                   "agent_problem": problem, "usage": usage, "checks": checks}
     (job / "room.json").write_text(json.dumps(data, indent=1), encoding="utf-8")
     say("Done", 1.0)
     return data
@@ -88,7 +105,8 @@ def describe(room: RoomTools, mesh: RoomMesh) -> dict:
     grid = _floor_grid(mesh.verts, w, h, d)
     spots, start = _standing_spots(room, s, w, d, grid)
     refs = [{"object": r.object, "known_ft": r.known_ft, "used": r.used,
-             "got_ft": round(r.measured_ft * room.scale()[0], 3)} for r in room.found.references]
+             "got_ft": round(r.measured_ft * room.scale()[0], 3),
+             "tape": r.source == "host"} for r in room.found.references]
     return {
         "room_type": room.found.room_type, "summary": room.found.summary,
         "size_m": [round(float(x), 4) for x in (w, h, d)],

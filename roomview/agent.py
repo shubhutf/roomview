@@ -166,6 +166,118 @@ def build_tools(room: RoomTools, say=lambda msg: None) -> list:
             mark, finish]
 
 
+INSPECT = """\
+You are the last check on a 3D model of a rented room before a renter sees it. The model was built \
+from a phone video. Each picture shows a video frame on the left and the finished model from exactly \
+the same spot on the right. Look for what a person would call broken: a fan with too many blades, a \
+torn or half missing cupboard, something drawn twice, a border that jumps, holes.
+
+You cannot repaint anything. You can only choose from the repair tools, and every repair goes back to \
+the real video, so nothing is invented. After your repairs the room is built again and all frames are \
+compared with it. If the match got worse, your repairs of that round are undone, and you are told.
+
+- keep_fan: when a ceiling fan is doubled, cut off or has extra blades. Pick the frame that shows \
+the whole fan, sharpest and with the most blades fully in the picture.
+- square_up: for box-shaped furniture (wardrobe, cupboard, fridge, table) that is torn or dented, \
+often because it is glossy. Not for beds, chairs, curtains or anything rounded.
+- leave_out: when one frame clearly put its part of the picture in the wrong place. Costs coverage, \
+so only when other frames show the same area.
+- paint_from: when an area is patched together from several frames with a visible jump, and one frame \
+shows that whole area well.
+
+Use view_frame before you point at anything. Repair the most visible faults first, at most 4 per \
+round. Small seams, blur and brightness differences are normal; leave them. When nothing is left that \
+these tools can improve, reply "Nothing left to repair" without calling a tool."""
+
+
+def build_repair_tools(room: RoomTools, say=lambda msg: None) -> list:
+    def run(message, fn, *args):
+        say(message)
+        try:
+            return json.dumps(fn(*args))
+        except ToolError as e:
+            return json.dumps({"error": str(e)})
+
+    @beta_tool
+    def view_frame(frame: int) -> list:
+        """See one video frame at full size. Points for the other tools are pixels in it.
+
+        Args:
+            frame: Frame number.
+        """
+        try:
+            im = room.view_frame(frame)
+        except ToolError as e:
+            return [{"type": "text", "text": str(e)}]
+        return [{"type": "text", "text": f"Frame {frame}, {im.shape[1]}x{im.shape[0]} pixels"},
+                _image(im)]
+
+    @beta_tool
+    def keep_fan(frame: int) -> str:
+        """Take the ceiling fan from this one frame, instead of joining it from several.
+
+        Args:
+            frame: The frame that shows the fan best.
+        """
+        return run(f"Repair: fan from frame {frame} only", room.keep_fan, frame)
+
+    @beta_tool
+    def square_up(label: str, frame: int, x1: float, y1: float, x2: float, y2: float,
+                  touches: list[str]) -> str:
+        """Rebuild box-shaped furniture as a clean box, painted with the video.
+
+        Args:
+            label: What it is, e.g. "Wardrobe". Use the name from the item list if it is there.
+            frame: A frame that shows it well.
+            x1: Left edge of the object in that frame.
+            y1: Top edge.
+            x2: Right edge.
+            y2: Bottom edge.
+            touches: Walls it stands against, from: left, right, far, door (as seen when entering).
+        """
+        return run(f"Repair: squaring up the {label.lower()}", room.square_up, label, frame,
+                   x1, y1, x2, y2, touches)
+
+    @beta_tool
+    def leave_out(frame: int) -> str:
+        """Do not use this frame for the model at all.
+
+        Args:
+            frame: The badly placed frame.
+        """
+        return run(f"Repair: leaving out frame {frame}", room.leave_out, frame)
+
+    @beta_tool
+    def paint_from(frame: int, x1: float, y1: float, x2: float, y2: float) -> str:
+        """Paint whatever is inside this part of the frame from this frame only.
+
+        Args:
+            frame: The frame that shows the area best.
+            x1: Left edge.
+            y1: Top edge.
+            x2: Right edge.
+            y2: Bottom edge.
+        """
+        return run(f"Repair: painting an area from frame {frame}", room.paint_from, frame,
+                   x1, y1, x2, y2)
+
+    return [view_frame, keep_fan, square_up, leave_out, paint_from]
+
+
+def inspector(say=lambda msg: None, client=None, usage=None):
+    """The `look` step of repair.repair_loop, done by Claude."""
+    client = client or anthropic.Anthropic()
+    usage = usage if usage is not None else {}
+
+    def look(pictures, notes, room):
+        items = [i.label for i in room.found.items if i.kind == "object"]
+        text = "Furniture already found: " + (", ".join(items) or "none") + ".\n"
+        text += "\n".join(notes) if notes else "This is the first check; nothing is repaired yet."
+        _run(client, usage, INSPECT, build_repair_tools(room, say), 12,
+             [{"type": "text", "text": text}, *[_image(p) for p in pictures]])
+    return look
+
+
 def available() -> bool:
     try:
         c = anthropic.Anthropic()
@@ -182,20 +294,29 @@ def run_agent(room: RoomTools, say=lambda msg: None, client=None) -> dict:
         _image(room.contact_sheet()),
         {"type": "text", "text": "Current state:\n" + json.dumps(room.room_status())},
     ]
+    usage = {}
+    _run(client, usage, SYSTEM, build_tools(room, say), 40, first)
+    room.found.agent = config.CLAUDE_MODEL
+    return usage
+
+
+def _run(client, usage, system, tools, turns, content) -> None:
+    """One conversation with tools; adds what it cost to `usage`."""
     runner = client.beta.messages.tool_runner(
         model=config.CLAUDE_MODEL,
         max_tokens=16000,
-        max_iterations=40,
+        max_iterations=turns,
         thinking={"type": "adaptive"},
         output_config={"effort": "medium"},
         cache_control={"type": "ephemeral"},
         betas=["server-side-fallback-2026-07-01"],
         extra_body={"fallbacks": "default"},   # retry on another model if one declines
-        system=SYSTEM,
-        tools=build_tools(room, say),
-        messages=[{"role": "user", "content": first}],
+        system=system,
+        tools=tools,
+        messages=[{"role": "user", "content": content}],
     )
-    usage = {"input": 0, "cached": 0, "output": 0, "turns": 0}
+    for k in ("input", "cached", "output", "turns"):
+        usage.setdefault(k, 0)
     last = None
     for last in runner:
         u = last.usage
@@ -205,5 +326,3 @@ def run_agent(room: RoomTools, say=lambda msg: None, client=None) -> dict:
         usage["turns"] += 1
     if last is not None and last.stop_reason == "refusal":
         raise RuntimeError("Claude declined to look at this video")
-    room.found.agent = config.CLAUDE_MODEL
-    return usage
