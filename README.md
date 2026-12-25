@@ -99,7 +99,6 @@ When the room is built, Claude gets photos and the model side by side and orders
 | `web/viewer.*` | what the renter sees |
 | `roomview/server.py`, `web/index.html` | upload page |
 
-Why it is built this way, and what else was considered: [DECISIONS.md](DECISIONS.md).
 
 ## How accurate it is
 

@@ -35,7 +35,7 @@ The first version trusted the network's camera positions and lens. The first rea
 
 It is not better everywhere: the untouched size of room2 went from -9% to -14% and that of office3 from 0 to -2%, because choosing other frames changes the network's guess of the scale. Room1 is still the odd one out.
 
-The ceiling-height correction (DECISIONS, section 7) did not switch on in any of the six rooms, so they show that it does no harm, not that it helps.
+The ceiling-height correction did not switch on in any of the six rooms, so they show that it does no harm, not that it helps.
 
 ## 2. After using things of known size
 
@@ -147,7 +147,7 @@ Trained for 28 minutes on the laptop's own graphics chip. 6 frames were kept bac
 |---|---|---|---|---|---|---|---|
 | PSNR in dB, higher is better | 9.3 | 18.0 | 20.9 | 22.0 | 16.7 | 16.5 | 17.2 |
 
-Our model used these 6 frames, so the two cannot be ranked by this number. What it showed is in DECISIONS, section 12.
+Our model used these 6 frames, so the two cannot be ranked by this number. By eye, the splat was sharper close to where the phone was, and smeared across the ceiling, on a plain wall and near the entrance.
 
 ## 5. Not tested
 
