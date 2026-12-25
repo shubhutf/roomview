@@ -6,15 +6,25 @@ It is built for someone in Delhi choosing a room in Bangalore: they should be ab
 
 ## Run it
 
-You need Python 3.10, 3.11 or 3.12 and about 5 GB of free disk. No graphics card is needed.
+You need Python 3.10 to 3.14 and about 5 GB of free disk. No graphics card is needed. On a Mac: an M-series chip and macOS 14 or newer.
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate          # Windows. On Mac or Linux: source .venv/bin/activate
+Windows:
+
+```powershell
+py -3.12 -m venv .venv          # or whichever of 3.10 to 3.14 you have: py -0 lists them
+.venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-**Add your Claude API key.** Copy `.env.example` to `.env` and put the key after `ANTHROPIC_API_KEY=`:
+Mac or Linux:
+
+```bash
+python3.13 -m venv .venv        # or 3.10 to 3.14. None yet? brew install python@3.13
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+**Add your Claude API key.** Copy `.env.example` to `.env` (Finder hides both, so on a Mac use `cp .env.example .env` and `open -e .env`) and put the key after `ANTHROPIC_API_KEY=`:
 
 ```
 ANTHROPIC_API_KEY=your-key-here

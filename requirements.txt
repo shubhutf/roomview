@@ -1,9 +1,13 @@
-# Python 3.10 to 3.12. Versions are the ones this was tested with.
+# Python 3.10 to 3.14. Versions are the ones this was tested with.
 torch==2.14.1
-numpy==1.26.4
-opencv-python-headless==4.11.0.86
-scipy==1.15.3
-scikit-image==0.25.2
+numpy==1.26.4; python_version < "3.13"
+numpy==2.5.5; python_version >= "3.13"
+opencv-python-headless==4.11.0.86; python_version < "3.13"
+opencv-python-headless==4.14.0.94; python_version >= "3.13"
+scipy==1.15.3; python_version < "3.13"
+scipy==1.18.1; python_version >= "3.13"
+scikit-image==0.25.2; python_version < "3.13"
+scikit-image==0.26.0; python_version >= "3.13"
 fast-simplification==0.2.0
 safetensors==0.8.0
 huggingface-hub==2.8.0
