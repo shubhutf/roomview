@@ -93,6 +93,20 @@ def test_agent_corrects_scale_and_writes_up(fake_api):
     assert "frame must be" in json.dumps(results(seen[3])[0]["content"])
 
 
+def test_claude_is_told_about_the_known_object(fake_api):
+    client, seen, script = fake_api
+    rec = make_room()
+    room = RoomTools(rec, find_layout(rec))
+    room.known_object = {"name": "Blue book", "height": 25.0, "width": 18.7}
+    script += [[("wall_height_from_object", {
+        "object": "Blue book", "known_cm": 25, "frame": 999, "x1": 1, "y1": 1, "x2": 1, "y2": 90,
+        "foot_x": 1, "foot_y": 200, "top_x": 1, "top_y": 0})], []]
+    run_agent(room, client=client)
+    said = json.dumps(seen[0]["messages"][0]["content"])
+    assert "Blue book" in said and "25 cm high and 18.7 cm wide" in said
+    assert "frame must be" in json.dumps(results(seen[1])[0]["content"])
+
+
 def test_claude_checks_the_finished_room(fake_api):
     client, seen, script = fake_api
     rec = make_room()

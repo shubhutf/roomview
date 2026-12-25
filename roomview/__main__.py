@@ -26,6 +26,9 @@ def main() -> None:
     p.add_argument("--no-agent", action="store_true")
     for side in ("width", "depth", "height"):
         p.add_argument(f"--{side}", type=float, help=f"tape-measured {side} in feet")
+    p.add_argument("--tile", type=float, help="one square floor tile with its gap, in cm")
+    p.add_argument("--object", nargs=3, metavar=("NAME", "HEIGHT_CM", "WIDTH_CM"),
+                   help="something of known size that stands against a wall in the video")
     p.add_argument("--whatsapp", help="owner's number, so the renter can ask about a spot")
     p = sub.add_parser("analyse")
     p.add_argument("video"); p.add_argument("--out", type=Path, required=True)
@@ -48,8 +51,10 @@ def main() -> None:
     if a.cmd == "run":
         out = a.out or Path("data") / Path(a.video).stem
         known = {k: getattr(a, k) for k in ("width", "depth", "height") if getattr(a, k)}
+        thing = a.object and {"name": a.object[0], "height": float(a.object[1]),
+                              "width": float(a.object[2])}
         d = pipeline.process(a.video, out, known, not a.no_agent, say,
-                             pipeline.phone(a.whatsapp))
+                             pipeline.phone(a.whatsapp), a.tile, thing)
         w, h, dep = d["size_ft"]
         print(f"\n{w:.1f} x {dep:.1f} ft, {h:.1f} ft high, within about {d['error_pct']}%")
         if d["run"]["agent_problem"]:
@@ -65,7 +70,8 @@ def main() -> None:
         room = pipeline.load(a.job)
         if a.name not in ("contact_sheet", "view_frame", "room_status", "measure",
                           "add_reference", "remove_reference", "choose_surface", "mark",
-                          "add_host_measurement", "finish"):
+                          "add_host_measurement", "count_tiles", "wall_height_from_object",
+                          "finish"):
             ap.error("unknown tool")
         out = getattr(room, a.name)(**json.loads(a.args))
         if isinstance(out, np.ndarray):

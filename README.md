@@ -60,6 +60,13 @@ python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
 
 30 to 60 seconds, phone sideways or upright, normal 1x lens, lights on. Start at the door, walk in slowly and go around the room. Show every corner, the floor and the ceiling, and get the whole window, AC and fan in one view each: something cut in two by the picture edge has to be joined from two frames, and that seam shows. If you can, measure one wall with a tape and type it in: that fixes the scale of everything else.
 
+No tape? Two other things work, and both are optional boxes on the upload page:
+
+- **Floor tiles.** Type the size of one square tile with its gap. Film the floor while walking along one row, wall to wall, both ways across the room. The app counts the tiles, cut pieces included. If it cannot see both walls in one row, it says so and changes nothing.
+- **A thing of known size**, like a book standing against a wall. Film it with that wall in view from floor to ceiling. Claude points at it, and the code works out the ceiling height. This one needs the API key.
+
+Tested on one real room so far: width 0% and length 1.2% off the tape with tiles, height 1% off with a book (points placed by hand, not yet by Claude).
+
 ## What the renter gets
 
 - **Look around**: swipe like a panorama, tap a white ring to walk there.

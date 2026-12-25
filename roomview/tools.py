@@ -34,11 +34,12 @@ class Reference:
     known_ft: float
     measured_ft: float        # with the network's scale, before correction
     sigma: float
-    source: str = "agent"     # or "host" for a tape measurement
+    source: str = "agent"     # "host" for a tape measurement, "tiles" for floor tiles counted
+                              # wall to wall, "object" for a height read off a known object
     view_sigma: float = 0.0   # error from the camera position, shared by everything measured
     view: str = ""            # in the same view: same frame, same surface
     used: bool = True
-    axis: int | None = None   # tape only: 0 width, 1 height, 2 length
+    axis: int | None = None   # a size of the room itself: 0 width, 1 height, 2 length
 
     @property
     def factor(self) -> float:
@@ -94,8 +95,9 @@ class RoomTools:
             r.used = True
         host = [r for r in refs if r.source == "host"]
         if host:                                         # a tape measure beats everything
+            taped = {r.axis for r in host}               # but only for the sides it measured
             for r in refs:
-                r.used = r.source == "host"
+                r.used = r.source == "host" or (r.axis is not None and r.axis not in taped)
         while True:
             use = [r for r in refs if r.used]
             logs = np.array([np.log(r.factor) for r in use] + ([] if host else [0.0]))
@@ -126,14 +128,17 @@ class RoomTools:
 
     def stretch(self) -> np.ndarray:
         """Correction for width, height and length. The same for all three, except that a
-        side measured by tape gets exactly the taped size."""
+        side measured by tape gets exactly the taped size, and a side measured by counting tiles
+        or with a known object gets that size."""
         out = np.full(3, self.scale()[0])
         ceiling, fix = getattr(self, "height_fix", (None, 1.0))      # see settle.height_fix
         if ceiling is not None and ceiling == self.lay.chosen["ceiling"]:
             out[1] *= fix
-        for r in self.found.references:
-            if r.source == "host" and r.axis is not None:
-                out[r.axis] = r.factor
+        for axis in range(3):
+            own = [r for r in self.found.references if r.axis == axis and r.used]
+            if own:
+                w = [1 / r.sigma ** 2 for r in own]
+                out[axis] = float(np.exp(np.average([np.log(r.factor) for r in own], weights=w)))
         return out
 
     # ---- geometry helpers ----------------------------------------------------------------
@@ -268,6 +273,101 @@ class RoomTools:
         self.found.references.append(ref)
         return self._after_scale(ref)
 
+    def count_tiles(self, tile_cm: float) -> dict:
+        """Count square floor tiles from wall to wall. `tile_cm` is one tile with its gap."""
+        if not 20 <= tile_cm <= 130:
+            raise ToolError("tile_cm must be between 20 and 130")
+        from . import tiles
+        size = tile_cm / 100
+        if getattr(self, "_rows", (None,))[0] != tile_cm:
+            self._rows = tile_cm, tiles.rows(self.rec, self.lay, size)
+        got = tiles.count(self.rec, self.lay, size, self._rows[1])
+        self.found.references = [r for r in self.found.references if r.source != "tiles"]
+        self.tile_cm, out = tile_cm, {}
+        for axis, name in ((0, "width"), (2, "length")):
+            if axis not in got:
+                out[name] = "not counted: no row of photos shows the tiles at both walls"
+                continue
+            n, sigma = got[axis]["tiles"], float(np.hypot(got[axis]["sigma"], 0.008))
+            ref = Reference(f"{n:.1f} floor tiles across the {name}", n * size * M_TO_FT,
+                            float(self.lay.size[axis]) * M_TO_FT, sigma, "tiles",
+                            view=f"tiles {name}", axis=axis)
+            # Being one whole tile out is the likely mistake, and the model is never that wrong
+            # in one direction only.
+            if abs(np.log(ref.factor)) > 0.25:
+                out[name] = f"not used: {n:.1f} tiles does not fit the 3D model at all"
+                continue
+            self.found.references.append(ref)
+            out[name] = {"tiles": round(n, 2), "size": feet(ref.known_ft),
+                         "uncertainty_percent": round(100 * sigma, 1),
+                         "frames": got[axis]["frames"]}
+        self.scale()
+        used = [r.factor for r in self.found.references if r.source == "tiles"]
+        if len(used) == 2 and max(used) / min(used) > 1 + 0.7 / min(
+                q["tiles"] for q in got.values()):
+            self.found.references = [r for r in self.found.references if r.source != "tiles"]
+            return {"width": "not used", "length": "not used", "warning":
+                    "the two counts do not fit one room; a tile was probably missed"}
+        return out
+
+    def wall_height_from_object(self, object: str, known_cm: float, frame: int, x1: float,
+                                y1: float, x2: float, y2: float, foot_x: float, foot_y: float,
+                                top_x: float, top_y: float) -> dict:
+        """Height of a wall from something of known size on it, both seen in one photo.
+
+        Whatever is wrong with the camera's place in that photo is wrong for both, so it
+        cancels out."""
+        if not 5 <= known_cm <= 250:
+            raise ToolError("known_cm must be between 5 and 250")
+        wall = {k: v for k, v in self._planes().items() if k not in ("floor", "ceiling")}
+        near = {k: abs(self._point(frame, (x1 + x2) / 2, (y1 + y2) / 2)[a] - at)
+                for k, (a, at) in wall.items()}
+        side = min(near, key=near.get)
+        if near[side] > 0.35:
+            raise ToolError("that object is not on or against a wall in this frame")
+        axis, at = wall[side]
+
+        def on(x, y):
+            o, ray, *_ = self._ray(frame, x, y)
+            t = (at - o[axis]) / ray[axis] if abs(ray[axis]) > 1e-6 else -1
+            if t <= 0:
+                raise ToolError("a point does not land on that wall")
+            return o + ray * t
+
+        thing = float(np.linalg.norm(on(x1, y1) - on(x2, y2)))
+        foot, top = on(foot_x, foot_y), on(top_x, top_y)
+        across = 2 if axis == 0 else 0
+        if abs(foot[across] - top[across]) > 0.6:
+            raise ToolError("the foot and top points must be one above the other")
+        px = float(np.hypot(x2 - x1, y2 - y1))
+        if px < 40 or thing < 0.03:
+            raise ToolError("the object is too small in this frame; use its longer side, or a "
+                            "frame that is closer")
+        high = float(top[1] - foot[1]) * known_cm / 100 / thing
+        now = float(self.lay.size[1])
+        ref = Reference(f"Wall height from the {object}, frame {frame}", high * M_TO_FT,
+                        now * M_TO_FT, float(np.hypot(0.015, 1.5 / px)), "object",
+                        view=f"object {frame}", axis=1)
+        s = self.scale()[0]
+        if abs(np.log(ref.factor / s)) > 0.2:
+            raise ToolError(f"that gives a wall {feet(high * M_TO_FT)} high, too far from the 3D "
+                            "model. Check the points, and that the foot and the top are visible.")
+        # The object also says how big the room is; the tiles say it too. They should agree.
+        others = [r for r in self.found.references if r.source in ("tiles", "host") and r.axis != 1]
+        apart = 0.0
+        if others:
+            apart = abs(float(np.log(known_cm / 100 / thing)
+                              - np.mean([np.log(r.factor) for r in others])))
+            if apart > 0.1:
+                ref.sigma = max(ref.sigma, apart / 2)
+        # Its left and right edge in one photo are two readings, so both are kept.
+        self.found.references.append(ref)
+        out = {"wall": side, "wall_height": feet(high * M_TO_FT), **self._after_scale(ref)}
+        if apart > 0.1:
+            out["warning"] = (f"the {object} and the tiles or tape disagree by {apart:.0%}; check "
+                              "the points, or measure in another frame")
+        return out
+
     def _after_scale(self, ref: Reference) -> dict:
         s, err = self.scale()
         f = [r.factor for r in self.found.references if r.used]
@@ -303,6 +403,12 @@ class RoomTools:
             self.lay.chosen[side] = old
             raise ToolError("that would make the room thinner than 80 cm")
         self.found.log.append(f"Moved the {side} surface from {old} to {candidate}: {reason}")
+        axis = SIDES[side][0]
+        for r in self.found.references:                  # the size stays, the model changed
+            if r.axis == axis:
+                r.measured_ft = float(self.lay.size[axis]) * M_TO_FT
+        if axis != 1 and any(r.source == "tiles" for r in self.found.references):
+            self.count_tiles(self.tile_cm)               # to the new wall
         s = self.stretch() * M_TO_FT
         return dict(zip(("width_ft", "height_ft", "depth_ft"), (self.lay.size * s).round(2)
                         .tolist()))

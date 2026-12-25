@@ -86,12 +86,21 @@ def phone(raw: str | None) -> str:
 
 
 def process(video, job: Path, known: dict | None = None, use_agent: bool = True,
-            say=lambda msg, frac=None: None, contact: str = "") -> dict:
+            say=lambda msg, frac=None: None, contact: str = "", tile_cm: float | None = None,
+            known_object: dict | None = None) -> dict:
     t0 = time.time()
     room = analyse(video, job, say)
     room.contact = contact
     for what, ft in (known or {}).items():
         room.add_host_measurement(what, ft)
+    room.known_object = known_object
+    if tile_cm:
+        say("Counting the floor tiles", 0.59)
+        try:
+            for side, got in room.count_tiles(tile_cm).items():
+                room.found.log.append(f"Tiles, {side}: {got}")
+        except Exception as e:                        # a floor it cannot read is not a failure
+            room.found.log.append(f"Tiles could not be counted: {type(e).__name__}: {e}")
     usage, problem = None, None
     from . import agent
     if use_agent and agent.available():
@@ -125,7 +134,7 @@ def describe(room: RoomTools, mesh: RoomMesh) -> dict:
     spots, start = _standing_spots(room, s, w, d, grid)
     refs = [{"object": r.object, "known_ft": r.known_ft, "used": r.used,
              "got_ft": round(r.measured_ft * room.scale()[0], 3),
-             "tape": r.source == "host"} for r in room.found.references]
+             "tape": r.source == "host", "set": r.axis is not None} for r in room.found.references]
     return {
         "room_type": room.found.room_type, "summary": room.found.summary,
         "size_m": [round(float(x), 4) for x in (w, h, d)],

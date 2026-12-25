@@ -753,6 +753,7 @@ function details() {
     const why = taped ? " (only a check, the tape decides)" : " (not used, it disagreed with the others)";
     room.references.forEach((r) => ul.append(el("li", "", r.tape
       ? `${r.object}: ${ftIn(r.known_ft / FT)}, set from the tape`
+      : r.set && r.used ? `${r.object}: ${ftIn(r.known_ft / FT)}`
       : `${r.object}: should be ${ftIn(r.known_ft / FT)}, came out as ${ftIn(r.got_ft / FT)}${r.used ? "" : why}`)));
   } else add("p", "quiet", "No object of known size was used to check the scale, so treat these as estimates.");
   add("p", "quiet", `The video showed ${room.seen_pct}% of the room's surfaces. Striped areas were not filmed.`);

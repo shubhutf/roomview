@@ -67,6 +67,22 @@ button,.btn{font:inherit;font-weight:600;border:0;border-radius:10px;min-height:
         <p class="quiet" style="margin:8px 0 0">Length runs from the door to the wall facing it.</p>
       </fieldset>
       <fieldset>
+        <legend>No tape? Use the floor tiles (optional)</legend>
+        <p class="quiet" style="margin:2px 0 0">For square tiles. Point the phone at the floor and walk slowly along one row, from one wall to the other. Do it both ways across the room.</p>
+        <div class="trio" style="grid-template-columns:1fr">
+          <label>One tile with its gap, cm<input name="tile" inputmode="decimal" autocomplete="off" placeholder="60.5"></label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Something of known size (optional)</legend>
+        <p class="quiet" style="margin:2px 0 0">Stand a book or box against a wall. Film it with that wall in view from the floor to the ceiling. Claude uses it to find the height.</p>
+        <div class="trio">
+          <label>What is it?<input name="thing" inputmode="text" maxlength="60" autocomplete="off" placeholder="Book"></label>
+          <label>Height, cm<input name="thing_height" inputmode="decimal" autocomplete="off"></label>
+          <label>Width, cm<input name="thing_width" inputmode="decimal" autocomplete="off"></label>
+        </div>
+      </fieldset>
+      <fieldset>
         <legend><label for="whatsapp">Your WhatsApp number (optional)</label></legend>
         <p class="quiet" style="margin:2px 0 0">The renter can tap a spot in the room and ask you about it. Anyone with the link can see this number.</p>
         <input id="whatsapp" name="whatsapp" inputmode="tel" autocomplete="tel" placeholder="+91 98765 43210" style="margin-top:8px">
@@ -131,6 +147,16 @@ $("form").onsubmit = (e) => {
     if (!(v >= 3 && v <= 60)) return fail("Enter measurements in feet, between 3 and 60, like 10.5.");
     body.append(k, v);
   }
+  for (const [k, lo, hi, what] of [["tile", 20, 130, "the tile size"], ["thing_height", 5, 250, "the object's height"], ["thing_width", 5, 250, "the object's width"]]) {
+    const raw = e.target.elements[k].value.trim();
+    if (!raw) continue;
+    const v = Number(raw);
+    if (!(v >= lo && v <= hi)) return fail(`Enter ${what} in cm, between ${lo} and ${hi}.`);
+    body.append(k, v);
+  }
+  const thing = e.target.elements.thing.value.trim();
+  if (!thing !== !(body.has("thing_height") || body.has("thing_width"))) return fail("Give the object's name and its height or width.");
+  if (thing) body.append("thing", thing);
   const phone = e.target.elements.whatsapp.value.trim();
   if (phone) body.append("whatsapp", phone);
   show("work"); $("steps").replaceChildren(); $("stage").textContent = "Uploading"; bar(0);
