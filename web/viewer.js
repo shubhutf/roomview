@@ -264,11 +264,12 @@ const overlap = (x, z, w, d, h) => {
 };
 
 // ---- state and cameras ------------------------------------------------------------------
-const state = { mode: "look", tools: { sizes: true, measure: false, fit: false, person: false } };
+const state = { mode: "look", tools: { sizes: true, measure: false, fit: false, person: false, ask: false } };
 const EYE = Math.min(1.6, H - 0.3);
 const look = { x: room.start.x, z: room.start.z, yaw: room.start.yaw, pitch: -0.12, fov: 75, vy: 0, vp: 0 };
 const doll = { yaw: 0.6, pitch: 0.85, dist: 1, vy: 0, vp: 0 };
 const plan = { zoom: 1 };
+const panel = () => [$("fit"), $("ask")].find((p) => !p.hidden);     // what covers the bottom of the screen
 let walk = null, touched = false, turned = false;
 
 function aim() {
@@ -283,7 +284,7 @@ function aim() {
     camera = persp;
     persp.fov = 40;
     const r = Math.hypot(W, D, H) / 2;
-    const base = r / Math.sin(THREE.MathUtils.degToRad(20)) / Math.min(1, a) * ($("fit").hidden ? 1.16 : 1.3);
+    const base = r / Math.sin(THREE.MathUtils.degToRad(20)) / Math.min(1, a) * (panel() ? 1.3 : 1.16);
     const dist = base * doll.dist;
     const c = v3(0, H * 0.32, 0);
     persp.position.set(c.x + dist * Math.cos(doll.pitch) * Math.sin(doll.yaw),
@@ -291,7 +292,7 @@ function aim() {
     persp.lookAt(c);
   } else {
     camera = ortho;
-    const padX = 170 / innerWidth, padY = ($("fit").hidden ? 330 : 400) / innerHeight;
+    const padX = 170 / innerWidth, padY = (panel() ? 400 : 330) / innerHeight;
     const s = Math.max(W / (a * Math.max(0.3, 1 - padX)), D / Math.max(0.3, 1 - padY)) / plan.zoom / 2;
     ortho.left = -s * a; ortho.right = s * a; ortho.top = s; ortho.bottom = -s;
     ortho.position.set(0, H + 5, 0);
@@ -299,9 +300,9 @@ function aim() {
     ortho.lookAt(0, 0, 0);
   }
   // Lift the outside views clear of whatever covers the bottom of the screen.
-  const panel = $("fit").hidden ? 0 : $("fit").offsetHeight * 0.4;
+  const lift = panel() ? panel().offsetHeight * 0.4 : 0;
   if (state.mode === "look") persp.clearViewOffset();
-  else camera.setViewOffset(innerWidth, innerHeight, 0, (state.mode === "doll" ? 40 : 0) + panel, innerWidth, innerHeight);
+  else camera.setViewOffset(innerWidth, innerHeight, 0, (state.mode === "doll" ? 40 : 0) + lift, innerWidth, innerHeight);
   camera.aspect = a;
   camera.updateProjectionMatrix();
   camera.updateMatrixWorld();
@@ -322,6 +323,7 @@ function applyMode(mode) {
 function hint(text) {
   if (text !== undefined) { $("hint").textContent = text; return; }
   if (state.tools.fit) return hint("");
+  if (state.tools.ask) return hint(ask.point ? "" : "Tap the spot you mean");
   if (state.tools.measure) return hint(tape.points.length === 1 ? "Now tap the other end" : "Tap two points to measure between them");
   if (state.mode === "doll" && !turned) return hint("Swipe to turn the room. Pinch to zoom.");
   hint(state.mode === "look" && !touched ? "Swipe to look around. Tap a white ring to walk there." : "");
@@ -337,7 +339,8 @@ function rayAt(e) {
   ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera);
   return ray;
 }
-const surfaceAt = (e) => rayAt(e).intersectObjects([solid, shell], true)[0]?.point;
+const hitAt = (e) => rayAt(e).intersectObjects([solid, shell], true)[0];
+const surfaceAt = (e) => hitAt(e)?.point;
 function floorAt(e) {
   const p = v3();
   return rayAt(e).ray.intersectPlane(new THREE.Plane(v3(0, 1, 0), 0), p) ? p : null;
@@ -405,6 +408,7 @@ cv.addEventListener("keydown", (e) => {
 
 function tap(e) {
   if (state.tools.measure) return tape.tap(surfaceAt(e));
+  if (state.tools.ask) return ask.tap(hitAt(e));
   if (state.mode !== "look" || dragBox) return;
   const p = floorAt(e);
   const hit = surfaceAt(e);
@@ -442,6 +446,97 @@ const tape = {
   },
 };
 scene.add(tape.group);
+
+// ---- ask the owner ----------------------------------------------------------------------
+/** Where a point is, in words an owner standing in the room can follow. */
+function whereIs(p, unseen) {
+  const about = (m) => { const n = Math.round(m * FT); return n < 1 ? "less than 1 ft" : `about ${n} ft`; };
+  const near = 0.15;
+  const item = room.items
+    .filter((it) => [p.x, p.y, p.z].every((v, i) => Math.abs(v - it.centre[i]) <= it.size[i] / 2 + near))
+    .sort((a, b) => a.size.reduce((s, v) => s * (v + 0.1), 1) - b.size.reduce((s, v) => s * (v + 0.1), 1))[0];
+  if (item && unseen && !item.wall) {                 // striped: the surface that the furniture hides
+    const [kind, word] = p.y < near ? ["floor", "under"] : H - p.y < near ? ["ceiling", "above"] : ["wall", "behind"];
+    return { kind, name: `the ${kind} ${word} the ${item.label.toLowerCase()}` };
+  }
+  if (item) return { kind: item.kind, name: `the ${item.label.toLowerCase()}` };
+  const left = p.x + half.x, right = half.x - p.x, far = p.z + half.z, door = half.z - p.z;
+  const walls = { left: [left, "left wall", `${about(door)} from the door wall`],
+    right: [right, "right wall", `${about(door)} from the door wall`],
+    far: [far, "wall facing the door", left < right ? `${about(left)} from the left corner` : `${about(right)} from the right corner`],
+    door: [door, "door wall", left < right ? `${about(left)} from the left wall` : `${about(right)} from the right wall`] };
+  const spot = `${about(door)} in from the door wall, ${left < right ? `${about(left)} from the left wall` : `${about(right)} from the right wall`}`;
+  if (p.y < 0.12) return { kind: "floor", name: `the floor, ${spot}` };
+  if (H - p.y < 0.12) return { kind: "ceiling", name: `the ceiling, ${spot}` };
+  const [gap, name, along] = Object.values(walls).sort((a, b) => a[0] - b[0])[0];
+  if (gap < 0.2) return { kind: "wall", name: `the ${name}, ${about(p.y)} up and ${along}` };
+  return { kind: "thing", name: `the thing standing ${spot}` };
+}
+const IDEAS = {
+  room: ["Is this room still available?", "What are the rent and deposit?", "Can we do a short video call from the room?"],
+  object: ["Does this stay in the room?", "Can you send a close-up photo?", "Is anything damaged here?"],
+  thing: ["What is this?", "Does this stay in the room?", "Can you send a close-up photo?"],
+  window: ["What is outside this window?", "Does it open fully?", "Is there a mosquito net?"],
+  door: ["Where does this door lead?", "Does it lock from inside?"],
+  wall: ["Is there any damp here?", "Is there a plug point here?", "Can you send a close-up photo?"],
+  floor: ["Is anything damaged here?", "Can you send a close-up photo?"],
+  ceiling: ["Is there any leak here?", "Can you send a close-up photo?"],
+};
+IDEAS.opening = IDEAS.door;
+const NOT_FILMED = "This part was not filmed. Can you send a photo?";
+const ask = {
+  point: null, about: null, pin: new THREE.Group(),
+  tap(hit) {
+    if (!hit) return;
+    // A ready-made question was about the last spot; one the renter typed is kept.
+    if (Object.values(IDEAS).flat().concat(NOT_FILMED).includes($("ask-text").value)) $("ask-text").value = "";
+    this.point = hit.point.clone();
+    const unseen = hit.object.parent === shell;        // striped: the video never showed it
+    this.about = { ...whereIs(this.point, unseen), unseen };
+    this.pin.position.copy(this.point);
+    this.pin.visible = true;
+    this.show();
+  },
+  clear() { this.point = this.about = null; this.pin.visible = false; $("ask-text").value = ""; this.show(); },
+  show() {
+    const a = this.about;
+    $("ask-about").textContent = a ? `About ${a.name}` : "About the whole room";
+    const ideas = a?.unseen ? [NOT_FILMED, ...IDEAS[a.kind]] : IDEAS[a?.kind || "room"];
+    $("ask-ideas").replaceChildren(...ideas.map((q) => {
+      const b = el("button", "", q);
+      b.onclick = () => { $("ask-text").value = q; this.link(); };
+      return b;
+    }));
+    $("ask-ideas").scrollLeft = 0;
+    this.link(); hint(); redraw();
+  },
+  message() {
+    // A link on this computer or this Wi-Fi would not open for the owner.
+    const online = /^https?:$/.test(location.protocol) && !/^(localhost|[\d.]+|\[.*\]|.*\.local)$/.test(location.hostname);
+    return [`Hi, I'm looking at the 3D view of your room (${room.room_type}, ${ftIn(W)} × ${ftIn(D)}).`,
+      `${this.about ? `About ${this.about.name}: ` : ""}${$("ask-text").value.trim()}`,
+      ...(this.about && /left|right/.test(this.about.name) ? ["(Left and right are as you walk in.)"] : []),
+      ...(online ? [location.href] : [])].join("\n");
+  },
+  link() {
+    const ready = !!$("ask-text").value.trim(), a = $("ask-send");
+    a.setAttribute("aria-disabled", !ready);
+    if (ready) a.href = `https://wa.me/${contact}?text=${encodeURIComponent(this.message())}`;
+    else a.removeAttribute("href");
+  },
+};
+const contact = String(room.contact || "").replace(/\D/g, "");
+$("ask-note").textContent = contact ? "You can read it once more before you send it."
+  : "Pick the owner's chat in WhatsApp, then send it.";
+for (const [r, colour, order] of [[0.055, 0xffffff, 8], [0.038, 0xc0492f, 9]]) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 14), new THREE.MeshBasicMaterial({ color: colour, depthTest: false, transparent: true }));
+  m.renderOrder = order;
+  ask.pin.add(m);
+}
+ask.pin.visible = false;
+scene.add(ask.pin);
+$("ask-text").oninput = () => ask.link();
+$("ask-close").onclick = () => { setTool("ask", false); $("ask-open").focus(); };
 
 // ---- will it fit? -----------------------------------------------------------------------
 const f = (ft) => ft / FT;
@@ -600,12 +695,13 @@ const person = (() => {
 // ---- buttons ----------------------------------------------------------------------------
 function setTool(name, on) {
   state.tools[name] = on;
-  if (on && name === "measure") setTool("fit", false);
-  if (on && name === "fit") setTool("measure", false);
+  const solo = ["measure", "fit", "ask"];               // these use the next tap, so one at a time
+  if (on && solo.includes(name)) solo.forEach((t) => { if (t !== name && state.tools[t]) setTool(t, false); });
   document.querySelector(`[data-tool=${name}]`).setAttribute("aria-pressed", on);
   if (name === "sizes") drawSizes();
   if (name === "measure" && !on) tape.clear();
   if (name === "fit") { $("fit").hidden = !on; document.body.classList.toggle("fitting", on); if (!on) removePiece(); }
+  if (name === "ask") { $("ask").hidden = !on; document.body.classList.toggle("asking", on); ask.clear(); }
   if (name === "person") {
     person.mesh.visible = person.tag.on = on;
     if (on && state.mode === "look") {
@@ -687,7 +783,11 @@ function sheet(open) {
 }
 $("info").onclick = () => sheet(true);
 $("sheet-close").onclick = () => sheet(false);
-addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("sheet").hidden) sheet(false); });
+addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!$("sheet").hidden) sheet(false);
+  else if (state.tools.ask) $("ask-close").click();
+});
 
 // ---- loop -------------------------------------------------------------------------------
 function resize() { renderer.setSize(innerWidth, innerHeight, false); redraw(); }
@@ -727,6 +827,6 @@ function frame(now) { step(now); requestAnimationFrame(frame); }
 resize();
 applyMode("look");
 requestAnimationFrame(frame);
-window.roomView = { state, look, doll, applyMode, setTool, tape, get piece() { return piece; },
+window.roomView = { state, look, doll, applyMode, setTool, tape, ask, whereIs, get piece() { return piece; },
   redraw, draw() { dirty = true; step(performance.now()); } };   // for tests
 })();

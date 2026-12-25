@@ -2,6 +2,7 @@
 import base64
 import json
 import pickle
+import re
 import time
 from pathlib import Path
 
@@ -67,10 +68,28 @@ def render(room: RoomTools, job: Path, say=lambda msg, frac=None: None, mesh=Non
     return data
 
 
+def phone(raw: str | None) -> str:
+    """A WhatsApp number as wa.me wants it: country code first, digits only."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    digits = re.sub(r"[^0-9]", "", raw)
+    if raw.startswith("00"):
+        digits = digits[2:]
+    elif not raw.startswith("+"):
+        digits = digits.lstrip("0")
+        if len(digits) == 10:                         # an Indian mobile without +91
+            digits = "91" + digits
+    if re.search(r"[^0-9\s()+.-]", raw) or not 9 < len(digits) < 16:
+        raise ValueError("Enter the WhatsApp number with its country code, like +91 98765 43210.")
+    return digits
+
+
 def process(video, job: Path, known: dict | None = None, use_agent: bool = True,
-            say=lambda msg, frac=None: None) -> dict:
+            say=lambda msg, frac=None: None, contact: str = "") -> dict:
     t0 = time.time()
     room = analyse(video, job, say)
+    room.contact = contact
     for what, ft in (known or {}).items():
         room.add_host_measurement(what, ft)
     usage, problem = None, None
@@ -121,6 +140,7 @@ def describe(room: RoomTools, mesh: RoomMesh) -> dict:
         "visit_checks": room.found.visit_checks,
         "seen_pct": _seen(mesh, room.lay.size * s), "colours": mesh.wall_colour,
         "grid": grid, "spots": spots, "start": start, "log": room.found.log,
+        "contact": getattr(room, "contact", ""),
     }
 
 
@@ -198,7 +218,7 @@ def _seen(mesh: RoomMesh, size, cell=0.12) -> int:
 
 
 def viewer_html(data: dict, glb: bytes) -> str:
-    """One file with everything inside: works offline and can be sent on WhatsApp."""
+    """One file with everything inside: works offline and can be sent as a file (but iPhones need the link)."""
     page = (WEB / "viewer.html").read_text(encoding="utf-8")
     safe = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
     parts = {"__TITLE__": "Room in 3D", "__CSS__": (WEB / "viewer.css").read_text("utf-8"),
@@ -206,7 +226,6 @@ def viewer_html(data: dict, glb: bytes) -> str:
              "__THREE__": (WEB / "three.min.js").read_text("utf-8"),
              "__JS__": (WEB / "viewer.js").read_text("utf-8")}
     out = []
-    import re
     for piece in re.split(r"(__(?:TITLE|CSS|ROOM|GLB|THREE|JS)__)", page):
         out.append(parts.get(piece, piece))
     return "".join(out)

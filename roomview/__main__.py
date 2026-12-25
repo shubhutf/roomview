@@ -26,6 +26,7 @@ def main() -> None:
     p.add_argument("--no-agent", action="store_true")
     for side in ("width", "depth", "height"):
         p.add_argument(f"--{side}", type=float, help=f"tape-measured {side} in feet")
+    p.add_argument("--whatsapp", help="owner's number, so the renter can ask about a spot")
     p = sub.add_parser("analyse")
     p.add_argument("video"); p.add_argument("--out", type=Path, required=True)
     p = sub.add_parser("tool")
@@ -47,7 +48,8 @@ def main() -> None:
     if a.cmd == "run":
         out = a.out or Path("data") / Path(a.video).stem
         known = {k: getattr(a, k) for k in ("width", "depth", "height") if getattr(a, k)}
-        d = pipeline.process(a.video, out, known, not a.no_agent, say)
+        d = pipeline.process(a.video, out, known, not a.no_agent, say,
+                             pipeline.phone(a.whatsapp))
         w, h, dep = d["size_ft"]
         print(f"\n{w:.1f} x {dep:.1f} ft, {h:.1f} ft high, within about {d['error_pct']}%")
         if d["run"]["agent_problem"]:

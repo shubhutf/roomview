@@ -8,6 +8,7 @@
 <style>__CSS__</style>
 </head>
 <body>
+<noscript><p class="full">This preview can't show the 3D room. On an iPhone, ask for the web link instead of the file. On a computer or Android phone, open the file in Chrome.</p></noscript>
 <canvas id="view" tabindex="0" aria-label="3D view of the room. Drag to look around, arrow keys also work."></canvas>
 <div id="labels" aria-hidden="true"></div>
 
@@ -17,6 +18,7 @@
   <p id="sub"></p>
 </header>
 <button id="info" class="round" aria-label="Room details" aria-expanded="false">Details</button>
+<button id="ask-open" class="round" data-tool="ask" aria-pressed="false">Ask the owner</button>
 
 <p id="hint" role="status"></p>
 
@@ -31,6 +33,14 @@
   </form>
   <div id="fit-state" hidden><span id="fit-msg" role="status"></span>
     <span class="acts"><button id="fit-turn" class="link">Turn</button><button id="fit-remove" class="link">Remove</button></span></div>
+</section>
+
+<section id="ask" hidden aria-label="Ask the owner">
+  <div id="ask-head"><p id="ask-about" role="status"></p><button id="ask-close" class="link">Close</button></div>
+  <div id="ask-ideas" role="group" aria-label="Common questions"></div>
+  <textarea id="ask-text" rows="2" maxlength="500" aria-label="Your question" placeholder="Type your question"></textarea>
+  <a id="ask-send" class="solid" target="_blank" rel="noopener">Open in WhatsApp</a>
+  <p id="ask-note"></p>
 </section>
 
 <nav id="dock">
@@ -51,7 +61,7 @@
   <button id="sheet-close" class="link">Close</button>
   <div id="sheet-body"></div>
 </aside>
-<div id="fail" hidden></div>
+<div id="fail" class="full" hidden></div>
 
 <script id="room" type="application/json">__ROOM__</script>
 <script id="glb" type="text/plain">__GLB__</script>

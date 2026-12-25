@@ -44,6 +44,7 @@ Without the web page:
 
 ```bash
 python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
+# add --whatsapp "+91 98765 43210" so questions go straight to the owner
 ```
 
 ### Good to know
@@ -51,7 +52,7 @@ python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
 - Without a key it still works, but nothing corrects the scale, so sizes are rougher. The page says so.
 - The key's organisation must allow 30-day data retention, which Claude Opus 5.6 needs. If it does not, set `ROOMVIEW_CLAUDE_MODEL=claude-opus-5-5` in `.env`.
 - What leaves your machine: up to 48 still frames, sent to the Claude API. The video itself does not, and the server deletes both once the room is built.
-- The result is one HTML file of about 12 MB with everything inside. It opens offline and can be sent on WhatsApp.
+- The result is one HTML file of about 12 MB with everything inside. It opens offline and can be sent as a file. On an iPhone send the link instead: the file preview there does not run the page's code, so it shows a message and not the room.
 
 ## How to film
 
@@ -63,6 +64,7 @@ python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
 - **Whole room** and **Floor plan**: the layout at a glance, with every wall in feet.
 - **Will it fit?**: drop in a bed, table, wardrobe or their own size. It turns red when it does not fit, and says "too close to be sure" when the gap is smaller than our own error.
 - **Measure**: tap any two points.
+- **Ask the owner**: tap a spot, pick or type a question, and WhatsApp opens with it written, including where the spot is ("the wall behind the wooden wardrobe"). Nothing is sent until the renter presses send. If the owner gave a number at upload it opens their chat, and anyone with the page can see that number. If not, the renter picks the chat.
 - **Person**: a 5'6" figure, because "9 ft wide" means little to most people.
 - **Details**: how accurate the sizes are, how we know, which parts were never filmed, and what to check on the visit.
 

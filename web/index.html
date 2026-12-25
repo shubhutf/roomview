@@ -66,6 +66,11 @@ button,.btn{font:inherit;font-weight:600;border:0;border-radius:10px;min-height:
         </div>
         <p class="quiet" style="margin:8px 0 0">Length runs from the door to the wall facing it.</p>
       </fieldset>
+      <fieldset>
+        <legend><label for="whatsapp">Your WhatsApp number (optional)</label></legend>
+        <p class="quiet" style="margin:2px 0 0">The renter can tap a spot in the room and ask you about it. Anyone with the link can see this number.</p>
+        <input id="whatsapp" name="whatsapp" inputmode="tel" autocomplete="tel" placeholder="+91 98765 43210" style="margin-top:8px">
+      </fieldset>
       <p class="note" id="nokey" style="margin:18px 0 0" hidden>No Claude API key is set, so sizes will be rougher. Add ANTHROPIC_API_KEY to the .env file and restart.</p>
       <button class="main" id="go" disabled>Build the 3D room</button>
       <p class="err" id="err" role="alert" hidden></p>
@@ -126,6 +131,8 @@ $("form").onsubmit = (e) => {
     if (!(v >= 3 && v <= 60)) return fail("Enter measurements in feet, between 3 and 60, like 10.5.");
     body.append(k, v);
   }
+  const phone = e.target.elements.whatsapp.value.trim();
+  if (phone) body.append("whatsapp", phone);
   show("work"); $("steps").replaceChildren(); $("stage").textContent = "Uploading"; bar(0);
   const x = new XMLHttpRequest();
   x.open("POST", "/api/rooms");

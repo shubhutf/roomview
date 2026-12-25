@@ -27,7 +27,7 @@ def _folder(job_id: str) -> Path:
 def _worker() -> None:
     """One room at a time: the models use all cores and a few GB of memory."""
     while True:
-        job_id, video, known = QUEUE.get()
+        job_id, video, known, contact = QUEUE.get()
         job = JOBS[job_id]
         job["state"] = "working"
 
@@ -37,7 +37,7 @@ def _worker() -> None:
             if not job["steps"] or job["steps"][-1] != msg:
                 job["steps"].append(msg)
         try:
-            data = pipeline.process(video, _folder(job_id), known, True, say)
+            data = pipeline.process(video, _folder(job_id), known, True, say, contact)
             job.update(state="done", size_ft=data["size_ft"], error_pct=data["error_pct"],
                        agent_problem=data["run"]["agent_problem"])
         except ValueError as e:                       # messages written for people
@@ -67,10 +67,15 @@ def status():
 
 @app.post("/api/rooms")
 def create(video: UploadFile = File(...), width: float | None = Form(None),
-           depth: float | None = Form(None), height: float | None = Form(None)):
+           depth: float | None = Form(None), height: float | None = Form(None),
+           whatsapp: str | None = Form(None)):
     known = {k: v for k, v in (("width", width), ("depth", depth), ("height", height)) if v}
     if any(not 3 <= v <= 60 for v in known.values()):
         raise HTTPException(400, "Measurements should be between 3 and 60 feet.")
+    try:
+        contact = pipeline.phone(whatsapp)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     job_id = secrets.token_urlsafe(9)
     folder = _folder(job_id)
     folder.mkdir(parents=True)
@@ -86,7 +91,7 @@ def create(video: UploadFile = File(...), width: float | None = Form(None),
         shutil.rmtree(folder)
         raise HTTPException(413, "This video is over 600 MB. Film a shorter one, about a minute.")
     JOBS[job_id] = {"state": "waiting", "progress": 0.0, "steps": []}
-    QUEUE.put((job_id, str(path), known))
+    QUEUE.put((job_id, str(path), known, contact))
     return {"id": job_id}
 
 

@@ -36,16 +36,16 @@ def test_a_file_that_is_not_a_video_gets_a_clear_message(client, tmp_path):
 def test_upload_view_and_download(client, tmp_path, monkeypatch):
     seen = {}
 
-    def fake(video, folder, known, use_agent, say):
-        seen.update(known)
+    def fake(video, folder, known, use_agent, say, contact):
+        seen.update(known, contact=contact)
         (folder / "room.html").write_text("<p>room</p>")
         return {"size_ft": [10, 8, 12], "error_pct": 4, "run": {"agent_problem": None}}
 
     monkeypatch.setattr(pipeline, "process", fake)
     job = client.post("/api/rooms", files={"video": ("a.mov", b"x")},
-                      data={"depth": "12.5"}).json()["id"]
+                      data={"depth": "12.5", "whatsapp": "098765 43210"}).json()["id"]
     assert wait(client, job)["size_ft"] == [10, 8, 12]
-    assert seen == {"depth": 12.5}
+    assert seen == {"depth": 12.5, "contact": "919876543210"}
     assert client.get(f"/r/{job}").text == "<p>room</p>"
     assert "attachment" in client.get(f"/r/{job}?download=true").headers["content-disposition"]
 
@@ -53,5 +53,21 @@ def test_upload_view_and_download(client, tmp_path, monkeypatch):
 def test_bad_requests(client):
     r = client.post("/api/rooms", files={"video": ("a.mp4", b"x")}, data={"width": "400"})
     assert r.status_code == 400
+    r = client.post("/api/rooms", files={"video": ("a.mp4", b"x")}, data={"whatsapp": "call me"})
+    assert r.status_code == 400 and "country code" in r.json()["detail"]
     assert client.get("/r/..%2f..%2fsecret").status_code == 404
     assert client.get("/r/doesnotexist").status_code == 404
+
+
+@pytest.mark.parametrize("typed, sent", [
+    ("", ""), (None, ""), ("9876543210", "919876543210"), ("09876543210", "919876543210"),
+    ("+91 98765-43210", "919876543210"), ("0091 98765 43210", "919876543210"),
+    ("919876543210", "919876543210"), ("+1 (415) 555-0100", "14155550100")])
+def test_whatsapp_numbers(typed, sent):
+    assert pipeline.phone(typed) == sent
+
+
+@pytest.mark.parametrize("typed", ["12345", "call me", "98765x43210", "+91 98765 43210 98765"])
+def test_wrong_whatsapp_numbers_are_refused(typed):
+    with pytest.raises(ValueError, match="country code"):
+        pipeline.phone(typed)
