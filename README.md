@@ -41,7 +41,7 @@ python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
 - Without a key it still works, but nothing corrects the scale, so sizes are rougher. The page says so.
 - The key's organisation must allow 30-day data retention, which Claude Opus 5.6 needs. If it does not, set `ROOMVIEW_CLAUDE_MODEL=claude-opus-5-5` in `.env`.
 - What leaves your machine: up to 48 still frames, sent to the Claude API. The video itself does not, and the server deletes both once the room is built.
-- The result is one HTML file of a few MB with everything inside. It opens offline and can be sent on WhatsApp.
+- The result is one HTML file of about 12 MB with everything inside. It opens offline and can be sent on WhatsApp.
 
 ## How to film
 
