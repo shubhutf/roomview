@@ -203,7 +203,8 @@ torn or half missing cupboard, something drawn twice, a border that jumps, holes
 
 You cannot repaint anything. You can only choose from the repair tools, and every repair goes back to \
 the real video, so nothing is invented. After your repairs the room is built again and all frames are \
-compared with it. If the match got worse, your repairs of that round are undone, and you are told.
+compared with it. Each repair is judged at its own spot: if the match there did not get better, that \
+repair is undone, and you are told.
 
 - keep_fan: when a ceiling fan is doubled, cut off or has extra blades. Pick the frame that shows \
 the whole fan, sharpest and with the most blades fully in the picture.

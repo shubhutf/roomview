@@ -59,6 +59,24 @@ def test_a_repair_that_helps_is_kept_and_one_that_hurts_is_undone(torn):
     assert len(top) > 50
 
 
+def test_repairs_of_one_round_are_judged_one_by_one(torn):
+    room = copy.deepcopy(torn)
+    lo, hi = BED
+    told = []
+
+    def look(pictures, notes, room):
+        told.append(list(notes))
+        if len(told) == 1:                               # one that helps, with some that hurt
+            room.repairs.boxes = {"Bed": (lo.tolist(), hi.tolist())}
+            room.repairs.drop = [0, 1, 2, 3, 4]
+
+    _, history = repair_loop(room, build(room), look)
+    kept = {t["repair"]: t["kept"] for t in history[1]["each"]}
+    assert kept.pop("squared up Bed") and len(kept) == 5 and not any(kept.values())
+    assert set(room.repairs.boxes) == {"Bed"} and room.repairs.drop == []
+    assert "kept" in told[1][-1] and "undone" in told[1][-1]
+
+
 def test_a_check_that_crashes_leaves_the_room_as_it_was(torn):
     room = copy.deepcopy(torn)
 

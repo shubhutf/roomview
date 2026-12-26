@@ -4,17 +4,21 @@ Every video frame has a known place in the room, so the model can be drawn from 
 and put next to the real photo. Claude compares the two and names what is wrong. It cannot
 repaint anything itself: it chooses from a few repairs (take the fan from one photo, square up
 a cupboard, leave a badly placed frame out) and the room is built again. Then all photos are
-compared once more, by plain arithmetic. If the match got worse, the repair is undone.
+compared once more, by plain arithmetic. Every repair is judged by itself and only where it changed
+the picture: a fan is a few percent of a few photos, too little to show in the score of the whole
+room. A repair that does not make its own spot match better is undone.
 """
 import copy
 from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 from .settle import move
 
 SIZE = 256                 # long side of the drawn views used for scoring
+BETTER = 0.97              # a repair must lower the mismatch at its own spot to this share
 
 
 @dataclass
@@ -25,8 +29,9 @@ class Repairs:
     paint: list = field(default_factory=list)           # frame, x1, y1, x2, y2 (picture shares)
 
 
-def draw(mesh, c2r, K, depth_shape, long_side=SIZE, verts=None):
-    """The mesh seen from one camera: colours, and which pixels show anything at all."""
+def draw(mesh, c2r, K, depth_shape, long_side=SIZE, verts=None, places=False):
+    """The mesh seen from one camera: colours, and which pixels show anything at all. With
+    `places` also the spot in the room that each pixel shows."""
     h, w = depth_shape
     s = long_side / max(h, w)
     H, W = round(h * s), round(w * s)
@@ -66,6 +71,11 @@ def draw(mesh, c2r, K, depth_shape, long_side=SIZE, verts=None):
                    np.clip(uv[m, 0] * t.shape[1], 0, t.shape[1] - 1).astype(int)]
     out, seen = np.zeros((H * W, 3), np.uint8), np.zeros(H * W, bool)
     out[at], seen[at] = np.clip(col * shade, 0, 255), True
+    if places:
+        spot = np.full((H * W, 3), np.nan, np.float32)
+        spot[at] = ((mesh.verts if verts is None else verts)[mesh.faces[f]]
+                    * bary[..., None]).sum(1)
+        return out.reshape(H, W, 3), seen.reshape(H, W), spot.reshape(H, W, 3)
     return out.reshape(H, W, 3), seen.reshape(H, W)
 
 
@@ -96,15 +106,131 @@ def mismatch(photo, drawn, seen) -> np.ndarray:
     return np.where(seen, np.clip(np.abs(a - b).mean(-1) / 90, 0, 1), 1)
 
 
-def compare(rec, c2r, mesh, settled=None, size=None):
-    """Average mismatch per frame, and the drawn views."""
-    scores, views = [], []
+@dataclass
+class Look:
+    """The model as every photo's camera sees it."""
+    views: list                # drawn pictures
+    seen: list                 # pixels that show anything
+    spots: list                # the place in the room behind each pixel
+    miss: list                 # mismatch with the photo, per pixel
+
+    @property
+    def scores(self) -> np.ndarray:
+        return np.array([m.mean() for m in self.miss])
+
+
+def compare(rec, c2r, mesh, settled=None, size=None) -> Look:
+    out = Look([], [], [], [])
     for i, photo in enumerate(rec.images):
         verts = move(mesh.verts, settled[i], size) if settled else None
-        view, seen = draw(mesh, c2r[i], rec.K[i], rec.depth[i].shape, verts=verts)
-        scores.append(float(mismatch(photo, view, seen).mean()))
-        views.append(view)
-    return np.array(scores), views
+        view, seen, spot = draw(mesh, c2r[i], rec.K[i], rec.depth[i].shape,
+                                verts=verts, places=True)
+        out.views.append(view)
+        out.seen.append(seen)
+        out.spots.append(spot)
+        out.miss.append(mismatch(photo, view, seen).astype(np.float32))
+    return out
+
+
+def _singles(a: Repairs, b: Repairs) -> list[tuple]:
+    """What b adds to a, one repair at a time."""
+    out = [("fan", b.fan)] if a.fan != b.fan and b.fan is not None else []
+    out += [("drop", i) for i in b.drop if i not in a.drop]
+    out += [("box", k) for k, v in b.boxes.items() if a.boxes.get(k) != v]
+    return out + [("paint", p) for p in b.paint if p not in a.paint]
+
+
+def _with(a: Repairs, b: Repairs, some: list[tuple]) -> Repairs:
+    """a, plus only these repairs of b."""
+    r = copy.deepcopy(a)
+    for kind, what in some:
+        if kind == "fan":
+            r.fan = what
+        elif kind == "drop":
+            r.drop = sorted({*r.drop, what})
+        elif kind == "box":
+            r.boxes = {**r.boxes, what: b.boxes[what]}
+        else:
+            r.paint = [*r.paint, what]
+    return r
+
+
+def _zone(room, c2r, repairs, kind, what):
+    """A function that says which places in the room a repair is about."""
+    if kind == "drop":                                   # what it showed, minus other repairs
+        mine = _zone(room, c2r, repairs, "paint", (what, 0, 0, 1, 1))
+        others = [_zone(room, c2r, repairs, k, w) for k, w in _singles(Repairs(), repairs)
+                  if k != "drop"]
+        return lambda P: mine(P) & ~np.any([z(P) for z in others] + [np.zeros(P.shape[:-1], bool)],
+                                           axis=0)
+    if kind == "box":
+        lo, hi = np.array(repairs.boxes[what])
+        return lambda P: ((P > lo - 0.15) & (P < hi + 0.15)).all(-1)
+    if kind == "fan":
+        from .mesh import _fans
+        height = room.lay.size[1]
+        P = np.concatenate([p["P"] for p in _fans(room.rec.depth, room.rec.K, c2r, height,
+                                                  room.rec.images)] or [np.full((1, 3), 1e9)])
+        lo, hi = P.min(0) - 0.15, P.max(0) + 0.15
+        hi[1] = height - 0.05                            # the fan, not the ceiling above it
+        return lambda P: ((P > lo) & (P < hi)).all(-1)
+    i, x1, y1, x2, y2 = what
+    d, K, T = room.rec.depth[i], room.rec.K[i], c2r[i]
+    h, w = d.shape
+    v, u = np.mgrid[int(y1 * h):int(np.ceil(y2 * h)):3, int(x1 * w):int(np.ceil(x2 * w)):3]
+    z = d[v, u]
+    P = np.stack([(u + 0.5 - K[0, 2]) / K[0, 0] * z, (v + 0.5 - K[1, 2]) / K[1, 1] * z, z], -1)
+    tree = cKDTree(P.reshape(-1, 3) @ T[:3, :3].T + T[:3, 3])
+    return lambda P: np.isfinite(tree.query(np.nan_to_num(P, nan=1e6).reshape(-1, 3),
+                                            distance_upper_bound=0.15)[0]).reshape(P.shape[:-1])
+
+
+def _nearby(photo, view, seen, zone, reach=24) -> float:
+    """Mismatch of a hanging thing where it fits best, up to `reach` pixels from its place.
+
+    The camera is never exact, so one good fan may hang beside its place in most photos. Two
+    fans fit nowhere."""
+    v, u = np.nonzero(cv2.dilate(zone.astype(np.uint8), np.ones((9, 9))))
+    h, w = zone.shape
+    a = cv2.resize(photo, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
+    a, b = cv2.GaussianBlur(a, (0, 0), 1), cv2.GaussianBlur(view.astype(np.float32), (0, 0), 1)
+    b *= np.clip(np.median(a[seen]) / max(np.median(b[seen]), 1), 0.5, 2) if seen.any() else 1
+
+    def at(dy, dx):
+        y, x = v + dy, u + dx
+        ok = (y >= 0) & (y < h) & (x >= 0) & (x < w)
+        if ok.mean() < 0.7:
+            return 1.0
+        m = np.abs(a[v[ok], u[ok]] - b[y[ok], x[ok]]).mean(-1) / 90
+        return float(np.where(seen[y[ok], x[ok]], np.clip(m, 0, 1), 1).mean())
+
+    steps = range(-reach, reach + 1, 4)
+    _, dy, dx = min((at(y, x), y, x) for y in steps for x in steps)
+    return min(at(dy + y, dx + x) for y in range(-3, 4) for x in range(-3, 4))
+
+
+def judge(room, c2r, repairs, old: Look, new: Look, kind, what) -> tuple[float, float]:
+    """Mismatch before and after one repair, only where it changed what the photos show."""
+    zone, a, b, n = _zone(room, c2r, repairs, kind, what), 0.0, 0.0, 0
+    for i, photo in enumerate(room.rec.images):
+        if i in repairs.drop:                            # it was called wrong, so it is no judge
+            continue
+        there = zone(old.spots[i]) | zone(new.spots[i])
+        diff = np.abs(cv2.GaussianBlur(old.views[i], (0, 0), 1).astype(np.float32)
+                      - cv2.GaussianBlur(new.views[i], (0, 0), 1)).mean(-1)
+        changed = there & ((diff > 12) | (old.seen[i] != new.seen[i]))
+        if changed.mean() < 0.002:
+            continue
+        if kind == "fan":
+            k = int(there.sum())
+            a += k * _nearby(photo, old.views[i], old.seen[i], there)
+            b += k * _nearby(photo, new.views[i], new.seen[i], there)
+        else:
+            k = int(changed.sum())
+            a += float(old.miss[i][changed].sum())
+            b += float(new.miss[i][changed].sum())
+        n += k
+    return (a / n, b / n) if n else (0.0, 0.0)
 
 
 def side_by_side(photo, view, number: int) -> np.ndarray:
@@ -133,38 +259,65 @@ def repair_loop(room, build, look, say=lambda msg: None, rounds=4):
     c2r = room_cameras(room.rec, room.lay)
     mesh = build(room.repairs)                           # also fits the photos to the walls
     fit = getattr(room, "settled", None), room.lay.size
-    scores, views = compare(room.rec, c2r, mesh, *fit)
-    history = [{"round": 0, "mismatch": round(float(scores.mean()), 4), "kept": True}]
+    now = compare(room.rec, c2r, mesh, *fit)
+    history = [{"round": 0, "mismatch": round(float(now.scores.mean()), 4), "kept": True}]
     notes = []
     for k in range(1, rounds + 1):
         say(f"Claude is checking the finished room, round {k}")
         before = copy.deepcopy(room.repairs)
-        show = worst_and_spread(scores)
+        show = worst_and_spread(now.scores)
         try:
-            look([side_by_side(room.rec.images[i], views[i], i) for i in show], notes, room)
+            look([side_by_side(room.rec.images[i], now.views[i], i) for i in show], notes, room)
             if room.repairs == before:
                 break                                    # nothing left that it can improve
             say("Rebuilding with the repairs")
-            new = build(room.repairs)
-            s, v = compare(room.rec, c2r, new, *fit)
+            asked, kept, tried = copy.deepcopy(room.repairs), before, []
+            new, then = mesh, now
+            # Leaving a frame out can tear a hole anywhere, so that is tried last, on its own.
+            for drops in (False, True):
+                group = [r for r in _singles(before, asked) if (r[0] == "drop") == drops]
+                if group:
+                    new, then, kept, said = _try(room, c2r, build, fit, new, then, kept, asked,
+                                                 group)
+                    tried += said
         except Exception as e:                           # keep the last room that was checked
             room.repairs = before
             history.append({"round": k, "kept": False, "problem": f"{type(e).__name__}: {e}"})
             break
-        better = s.mean() < 0.997 * scores.mean()        # a tie is not worth a change
-        history.append({"round": k, "mismatch": round(float(s.mean()), 4), "kept": bool(better),
-                        "repairs": _words(before, room.repairs)})
-        notes.append(f"Round {k}: {history[-1]['repairs']}. Mismatch {scores.mean():.4f} -> "
-                     f"{s.mean():.4f}, " + ("kept." if better else "worse, so undone."))
-        if better:
-            mesh, scores, views = new, s, v
-        else:
-            room.repairs = before
+        better = kept != before
+        history.append({"round": k, "mismatch": round(float(then.scores.mean()), 4),
+                        "kept": better, "repairs": _words(before, asked), "each": tried})
+        notes.append(f"Round {k}, mismatch at the spot of each repair: " + "; ".join(
+            f"{t['repair']} {t['before']} -> {t['after']}, " + ("kept" if t["kept"] else "undone")
+            for t in tried) + ".")
+        room.repairs, mesh, now = kept, new, then
     for item in room.found.items:                        # a squared-up cupboard has a new size
         if item.label in room.repairs.boxes:
             lo, hi = np.array(room.repairs.boxes[item.label])
             item.centre, item.size = ((lo + hi) / 2).tolist(), (hi - lo).tolist()
     return mesh, history
+
+
+def _try(room, c2r, build, fit, mesh, now, base, asked, group):
+    """Builds the room with a group of repairs and keeps those that help at their own spot."""
+    want = _with(base, asked, group)
+    new = build(want)
+    then = compare(room.rec, c2r, new, *fit)
+    said, good = [], []
+    for kind, what in group:
+        a, b = judge(room, c2r, want, now, then, kind, what)
+        ok = b < BETTER * a
+        good += [(kind, what)] if ok else []
+        said.append({"repair": _words(base, _with(base, asked, [(kind, what)])),
+                     "before": round(a, 3), "after": round(b, 3), "kept": ok})
+    if good and len(good) < len(group):                  # build it with only those that help
+        want = _with(base, asked, good)
+        new = build(want)
+        then = compare(room.rec, c2r, new, *fit)
+    rest = [i for i in range(len(now.miss)) if i not in want.drop]
+    if good and then.scores[rest].mean() < 1.02 * now.scores[rest].mean():
+        return new, then, want, said
+    return mesh, now, base, [{**t, "kept": False} for t in said]
 
 
 def _words(a: Repairs, b: Repairs) -> str:

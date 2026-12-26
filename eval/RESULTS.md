@@ -99,7 +99,7 @@ What changed: tiles are measured in at least 4 frames, doors count for little, e
 
 ### How well the finished room matches the photos
 
-The finished room is drawn from the place of each of the 48 photos and compared with it (0 = the same, 1 = nothing in common). This is the number that decides if a repair is kept.
+The finished room is drawn from the place of each of the 48 photos and compared with it (0 = the same, 1 = nothing in common). At the time this number decided if a repair is kept; now each repair is scored only where it changed the picture.
 
 | | Mismatch |
 |---|---|
@@ -151,7 +151,7 @@ Our model used these 6 frames, so the two cannot be ranked by this number. By ey
 
 ## 5. Not tested
 
-- The agent with a real API key, including its check of the finished room. Both are tested against a stand-in for the API (`tests/test_agent.py`, `tests/test_repair.py`).
+- The corrected repair check with a real API key. The agent has had one real run (see the README), before that correction. The tests use a stand-in for the API (`tests/test_agent.py`, `tests/test_repair.py`).
 - Bare rooms with blank walls, rooms with big mirrors, and rooms that are not rectangular. Expect these to be worse. An L-shaped room comes out as a rectangle.
 - More than one real phone video. The Replica videos are computer-rendered, so they have no motion blur or shaky hands.
 

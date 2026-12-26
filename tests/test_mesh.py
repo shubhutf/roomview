@@ -36,10 +36,20 @@ def test_a_tilted_fan_is_levelled_and_kept_whole():
     c2r = np.stack([UP, UP])
     found = _fans(np.stack([depth, depth]), np.stack([K, K]), c2r, 3.0)
     assert [p["i"] for p in found] == [0, 1]
-    V, faces, label = _sheets(found, depth.shape)
+    V, faces, label, _ = _sheets(found, depth.shape)
     assert np.ptp(V[:, 1]) < 1e-6 and abs(V[0, 1] - 2.6) < 0.05
     assert abs(len(V) - fan.sum()) < 0.05 * fan.sum()       # the second frame adds nothing new
     assert set(label) == {0} and len(faces) > 1.5 * fan.sum()
+
+
+def test_a_fan_seen_by_two_cameras_that_disagree_is_still_one_fan():
+    depth, fan = _fan()
+    off = UP.copy()
+    off[:3, 3] += [0.12, 0, -0.08]                        # this camera is believed 14 cm away
+    found = _fans(np.stack([depth, depth]), np.stack([K, K]), np.stack([UP, off]), 3.0)
+    V, faces, label, seen = _sheets(found, depth.shape)
+    assert abs(len(V) - fan.sum()) < 0.05 * fan.sum()     # not six blades
+    assert len(seen) == len(V) and len(set(label)) == 1
 
 
 def test_narrow_things_that_are_not_fans_are_left_alone():

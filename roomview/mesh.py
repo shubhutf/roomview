@@ -206,7 +206,48 @@ def _fans(depth, K, c2r, height, images=None):
         y = np.median(np.concatenate([p["y"] for p in fan if p["whole"]]))
         for p in fan:
             p["P"] = p["eye"] + p["ray"] * ((y - p["eye"][1]) / p["ray"][:, 1])[:, None]
+        _one_fan(fan)
     return [p for fan in fans for p in fan]
+
+
+def _one_fan(fan, near=0.025, least=0.6):
+    """Slides what each photo shows of a fan onto the photo that shows most of it.
+
+    The cameras are a few centimetres off, up high even more, and a fan drawn twice 15 cm apart
+    looks like a fan with six blades. `at` is where the points belong; None if they do not fit."""
+    best = max(fan, key=lambda p: (p["whole"], len(p["P"])))
+    best["at"] = best["P"]
+    to = best["P"][:, [0, 2]]
+    tree = cKDTree(to)
+    for p in fan:
+        if p is best:
+            continue
+        P = p["P"][:, [0, 2]]
+        some = P[::max(1, len(P) // 1500)]
+        found = 0, None
+        for dx in np.arange(-0.4, 0.41, 0.1):
+            for dz in np.arange(-0.4, 0.41, 0.1):
+                turn, shift = np.eye(2), np.array([dx, dz])
+                for reach in (0.15, 0.1, 0.06, 0.04, 0.03, 0.03):
+                    gap, k = tree.query(some @ turn.T + shift, distance_upper_bound=reach)
+                    ok = np.isfinite(gap)
+                    if ok.sum() < 30:
+                        break
+                    a, b = some[ok], to[k[ok]]
+                    U, _, Vt = np.linalg.svd((a - a.mean(0)).T @ (b - b.mean(0)))
+                    turn = Vt.T @ np.diag([1, np.linalg.det(Vt.T @ U.T)]) @ U.T
+                    shift = b.mean(0) - turn @ a.mean(0)
+                far = np.abs(some @ turn.T + shift - some).max()
+                if turn[0, 0] < 0.97 or far > 0.35:      # that would be another blade
+                    continue
+                fits = np.isfinite(tree.query(some @ turn.T + shift, distance_upper_bound=near)[0])
+                if fits.mean() > found[0]:
+                    found = fits.mean(), (turn, shift)
+        p["at"] = None
+        if found[0] > least:
+            turn, shift = found[1]
+            Q = P @ turn.T + shift
+            p["at"] = np.column_stack([Q[:, 0], p["P"][:, 1], Q[:, 1]])
 
 
 def _behind_fans(fans, c2r, K, shape, aim, height, reach=0.15):
@@ -236,30 +277,34 @@ def _behind_fans(fans, c2r, K, shape, aim, height, reach=0.15):
 
 def _sheets(parts, shape, min_px=100):
     """Triangles straight from the pixels of the frame that saw most of a fan; other frames
-    only add what that one missed."""
+    only add what that one missed. Also returns where each corner was in its own photo."""
     V, F, L, n = [np.zeros((0, 3))], [np.zeros((0, 3), int)], [np.zeros(0, int)], 0
+    seen = [np.zeros((0, 3))]
+    if len(parts) > 1:
+        parts = [p for p in parts if p["at"] is not None] or [max(parts, key=lambda p: len(p["P"]))]
     left = [np.ones(len(p["P"]), bool) for p in parts]
     while parts:
         k = int(np.argmax([m.sum() for m in left]))
         if left[k].sum() < min_px:
             break
         p, m = parts[k], left[k].copy()
-        P = p["P"][m]
+        P = p["P"][m] if p["at"] is None else p["at"][m]
         idx = np.full(shape, -1)
         idx[p["v"][m], p["u"][m]] = np.arange(len(P))
         a, b, c, d = idx[:-1, :-1], idx[1:, :-1], idx[1:, 1:], idx[:-1, 1:]
         f = np.concatenate([np.stack(t, -1).reshape(-1, 3) for t in ((a, b, c), (a, c, d))])
         f = f[(f >= 0).all(1)]
         V.append(P)
+        seen.append(p["P"][m])
         F.append(f + n)
         L.append(np.full(len(f), p["i"]))
         n += len(P)
         tree = cKDTree(P)
         for j, q in enumerate(parts):
             if left[j].any():
-                left[j][left[j]] = tree.query(q["P"][left[j]])[0] > 0.012
+                left[j][left[j]] = tree.query(q["at"][left[j]])[0] > 0.03
         left[k][:] = False
-    return np.concatenate(V), np.concatenate(F), np.concatenate(L)
+    return np.concatenate(V), np.concatenate(F), np.concatenate(L), np.concatenate(seen)
 
 
 def _square(depth, K, c2r, boxes, room, front=0.25, spill=0.1):
@@ -606,10 +651,11 @@ def build_mesh(rec: Reconstruction, lay: Layout, sharpness=None,
     back_l, back_h = _label_faces(back_v, back_f, rec, c2r, sharp, aim, see_through=True, veil=veil,
                                   half=half)
     keep = back_l >= 0                                   # the rest was never filmed
-    thin_v, thin_f, thin_l = _sheets(fans, rec.depth.shape[1:])
+    thin_v, thin_f, thin_l, thin_seen = _sheets(fans, rec.depth.shape[1:])
     faces = np.concatenate([faces, back_f[keep] + len(verts), thin_f + len(verts) + len(back_v)])
     label = np.concatenate([label, back_l[keep], thin_l])
     hidden = np.concatenate([hidden, back_h[keep], np.zeros(len(thin_l), bool)])
+    photo = np.concatenate([verts, back_v, thin_seen])   # where the photos show each corner
     verts = np.concatenate([verts, back_v, thin_v])
     textures = _even_exposure(verts, rec, c2r, rec.images, aim)
     uv = np.zeros((len(faces), 3, 2))
@@ -618,7 +664,7 @@ def build_mesh(rec: Reconstruction, lay: Layout, sharpness=None,
         if not m.any():
             continue
         h, wpx = rec.depth[i].shape
-        u, v, *_ = _project(aim(verts[faces[m]].reshape(-1, 3), i), c2r[i], rec.K[i], rec.depth[i])
+        u, v, *_ = _project(aim(photo[faces[m]].reshape(-1, 3), i), c2r[i], rec.K[i], rec.depth[i])
         uv[m] = np.stack([u / wpx, v / h], 1).reshape(-1, 3, 2)
 
     # A bit of ceiling the fan hides in every photo gets the colour of the ceiling next to it.
