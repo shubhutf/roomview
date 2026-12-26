@@ -113,7 +113,7 @@ When the room is built, Claude gets photos and the model side by side and orders
 
 ## How accurate it is
 
-- **A second real bedroom, measured blind:** the estimate was written down before anyone gave a tape number. Width 0.8% too big, length 1.5% and height 2.3% too small, where the app claimed "within about 7%". A later version, which places the ceiling photos better, makes the walls 3 to 4% too short and the height right. So expect up to about 4%, not 1%.
+- **A second real bedroom, measured blind:** the estimate was written down before anyone gave a tape number. Width 0.8% too big, length 1.5% and height 2.3% too small, where the app claimed "within about 7%". The current version, run again without a tape, makes the width 4% too big, the length 3.5% too small and the height right. So expect up to about 5%, not 1%.
 - **The first real bedroom:** four videos, no tape typed in and no Claude. Width and length came within 3%, the height 4 to 7% too tall. The method was corrected after seeing that tape, so this one is not a blind test. The finished room linked above is a different case: it uses the tape sizes and some repairs picked by hand, so a plain run looks rougher and gives slightly different sizes.
 - **Six laser-scanned test rooms:** proportions within 1% in five, within 2.3% in the other. The size itself, before Claude or a tape corrects it, is 2 to 15% too small.
 - **Not done yet:** a run of the Claude agent with a real API key. In the tests above the known-size objects were picked outside the app, and so were the repairs in the finished room.

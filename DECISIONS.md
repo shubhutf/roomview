@@ -41,6 +41,7 @@ Splatting could later sit on top of this for looks, with sizes still coming from
 | Plain Claude | 330 (-8%) | 340 (+2%) | 305 (+1%) |
 | This app, blind | +1% | -2% | -2% |
 | This app, later version, tape not used | -3% | -4% | 0% |
+| This app, current version, tape not used | +4% | -4% | 0% |
 
 - **For a rough size, plain Claude is often enough.** It beat the first version of this app in the first room.
 - **It got worse when part of the room was hidden.** The second room is messier, and a cupboard hides one end of the window wall. Claude assumed the window was centred, came out 30 cm short, and made the longer wall the shorter one. It named that hidden end as its main doubt. This is one case, so it is a likely weakness, not a proven one.
