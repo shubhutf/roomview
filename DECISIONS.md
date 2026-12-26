@@ -70,6 +70,8 @@ It worked on clean test videos and fell apart on the first real phone video: thr
 
 The frames are also chosen with this in mind: up to 48, by how far the camera moved, so that neighbours always overlap. Neighbours are lined up first, helped by details followed through the video between them, and only then frames that are far apart. Without that order, repeating patterns such as the ceiling border and the wallpaper pulled the wrong photos together. Last, each photo is laid flat on the wall it shows and matched again there, which links photos taken from very different angles.
 
+**Later: follow the video when the network loses the thread.** On some videos the network turned photos the wrong way, by 38 degrees for the middle photo of the worst one, and matching could not recover from that. Now every photo is also linked to the next one through the video between them. If those links clearly contradict the network, its cameras are dropped and the walk is built from the links, squared to the walls of the room.
+
 Close-ups of a plain ceiling share almost no details with other photos, so nothing holds them in place. In the second real room six of them ended up in the wrong spot. Such a photo is now placed again from the 3D points of one that is placed well, and a small loose group may slide along the ceiling until its border lines fit. Both need clear agreement, or nothing is moved.
 
 One thing is left. The depth network bends each photo slightly, so no camera position makes both its walls and its ceiling fit. For the *picture* only, each photo may slide up to a few centimetres along a wall until it meets its neighbours. Sizes are never taken from that step.
@@ -140,7 +142,20 @@ To keep it fair, the app built the room from the new video with no sizes given, 
 
 - **It is not a blind test.** The tape sizes were known while this was built. The blind numbers are the ones in the table.
 - **Claude has not placed the book points yet.** They were placed by hand, because there was no API key. The book's two edges gave 324 and 309 cm, and 316 is their average, so the height can be about 3% off.
-- **It needs a full row.** Four older videos never show one row of tiles from wall to wall. There the app says it could not count, and changes nothing.
+- **It needs the tiles at both walls.** They no longer have to be in one unbroken row: rows that share no tile are joined by where the cameras stood.
+
+**Four videos of that room, by the app alone.** Only the tile size was typed in: no tape, no book, no Claude, nothing moved by hand. Tape: 365 x 373 x 313 cm.
+
+| Video | Width | Length | Height | Tiles counted |
+|---|---|---|---|---|
+| 1 | 355 (-3%) | 369 (-1%) | 327 (+4%) | none, the count was refused |
+| 2 | 362 (-1%) | 369 (-1%) | 336 (+7%) | width and length |
+| 3 | 358 (-2%) | 371 (-1%) | 329 (+5%) | width |
+| 4 | 374 (+3%) | 374 (0%) | 329 (+5%) | width and length |
+
+- **The code before this got video 3 badly wrong:** 314 cm wide, 14% too small, because it missed a tile.
+- **Refusing a count came from a failure.** On video 1 the new code first gave 338 cm, because one badly placed photo decided where a wall was. Now all photos must show a tile of about the same size, and the count must fit that size. The tape was known when this was added.
+- **The height is still too tall.** Few photos show the floor and the ceiling together, and tiles say nothing about height. That needs a tape or the book.
 - **Square tiles only.**
 
 ## What I would do next

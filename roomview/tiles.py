@@ -7,7 +7,7 @@ that show the same piece of floor are then linked, so every tile line gets one n
 room. A wall's length is the number of the line at one end minus the number at the other, cut
 pieces included. Nothing here guesses: a wall with no clear row of tiles gets no answer.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -18,6 +18,7 @@ from .settle import _grid, _on_plane
 PX = 200                    # pixels per metre of the flat floor picture
 BIN = 0.005                 # metres
 LINE = 0.012                # a dark spot this close to a grid line, in tiles, belongs to it
+ODD = 0.125        # tiles are all equal: a size that is off by more than this is a mistake
 
 
 @dataclass
@@ -206,12 +207,22 @@ def _plane(P, N, near=0.03):
     return n, d, int((np.abs(P @ n - d) < near).sum())
 
 
-def ends(rec, lay, view: View, step=0.02, reach=0.45) -> dict:
+def _fronts(lay, side, deep=0.9) -> list[float]:
+    """A wall and the big flat fronts that stand up to `deep` metres before it, like a cupboard."""
+    wall, face = lay.offset(side), SIDES[side][1]
+    lead = max((c.area for c in lay.candidates[side]), default=0)
+    return [wall] + [c.offset for c in lay.candidates[side]
+                     if c.area > 0.25 * lead and 0.25 < (c.offset - wall) * face < deep]
+
+
+def ends(rec, lay, view: View, step=0.02, reach=0.3) -> dict:
     """Where the floor stops at each wall in this photo: side -> (place on the grid, how many
     centimetre-wide strips of floor stop there).
 
     Walking over the grid away from the camera, the first thing that rises from the floor is the
-    foot of a wall, or furniture. Only stops near the app's own wall count, so a bed does not."""
+    foot of a wall, or furniture. Only stops near the app's own wall count, so a bed does not.
+    Where a cupboard hides the foot of the wall, the floor stops at its front; the 3D model knows
+    how far that front stands before the wall, and that is added."""
     i = view.frame
     p, n, ok = surface(rec, i)
     h, w = rec.depth[i].shape
@@ -249,12 +260,13 @@ def ends(rec, lay, view: View, step=0.02, reach=0.45) -> dict:
         at = c[k]
         if face > 0:                                     # always walk away from the room
             F, T, S, at = F[:, ::-1], T[:, ::-1], S[:, ::-1], at[::-1]
-        near = view.shift[k] + (lay.offset(side) - lay.lo[axis] - eye[axis]) / tile
+        fronts = _fronts(lay, side)
+        near = view.shift[k] + (np.array(fronts) - lay.lo[axis] - eye[axis]) / tile
         stops = []
         for f, t, s in zip(F, T, S):
             run = np.convolve(t, np.ones(3), "valid") == 3
             for q in np.nonzero(run)[0]:
-                if f[max(q - 8, 0):q].sum() >= 4 and abs(at[q] - near) < reach / tile:
+                if f[max(q - 8, 0):q].sum() >= 4 and np.abs(at[q] - near).min() < reach / tile:
                     real = view.shift[k] + (at[q:q + 3] - view.shift[k]) * s[q:q + 3]
                     stops.append(float(np.median(real)))
                     break
@@ -264,7 +276,9 @@ def ends(rec, lay, view: View, step=0.02, reach=0.45) -> dict:
         # The foot of a wall is one straight line; take the place where most strips stop.
         close = np.abs(stops[:, None] - stops) < 0.03
         q = int(close.sum(1).argmax())
-        out[side] = float(stops[close[q]].mean()), int(close[q].sum())
+        foot = float(stops[close[q]].mean())
+        front = fronts[int(np.abs(foot - near).argmin())]
+        out[side] = foot + (fronts[0] - front) / tile, int(close[q].sum())
     return out
 
 
@@ -423,17 +437,77 @@ def rows(rec, lay, tile) -> list[dict[int, View]]:
             group[i] = View(i, *c, share, sum(lines), dark[i][2])
         out.append(group)
         left -= set(cams)
-    return sorted(out, key=lambda g: -len(g))
+    return _join(rec, lay, out)
+
+
+def _join(rec, lay, groups, wrong=0.22) -> list[dict[int, View]]:
+    """Rows that never share a tile get one numbering from where the cameras stood.
+
+    The 3D model knows the way from one photo to another to within a few centimetres, and lines
+    are 60 cm apart, so the way between two rows must come out as a whole number of tiles. If it
+    does not, or the photos disagree about the number, the rows stay apart."""
+    eye = rec.c2w[:, :3, 3] @ lay.R.T - lay.lo
+    rows = []
+    for g in groups:
+        # A photo that the model has turned the wrong way would number the lines across.
+        ok = {i: v for i, v in g.items() if v.seen > 0.7 and v.lines >= 3 and v.turn[0, 0] > 0.93}
+        if ok:
+            rows.append((dict(g), ok))
+    rows.sort(key=lambda r: -sum(v.area * v.seen for v in r[1].values()))
+    tile = np.median([eye[i, 1] / v.height for _, ok in rows for i, v in ok.items()] or [1])
+
+    def way(a, b):
+        """Whole tiles to add to b's numbers to continue a's, and how well the photos agree."""
+        near = sorted((np.linalg.norm(eye[i, [0, 2]] - eye[j, [0, 2]]), i, j) for i in a for j in b)
+        gap = np.array([(eye[j] - eye[i])[[0, 2]] / tile - (b[j].shift - a[i].shift)
+                        for _, i, j in near[:7]])
+        mid = np.median(gap, 0)
+        off = np.abs(gap - np.round(mid)).max(1)
+        return np.round(mid), float(np.median(off))
+
+    k = 0
+    while k < len(rows):
+        whole, ok = rows[k]
+        best = None
+        for q in range(k + 1, len(rows)):
+            add, off = way(ok, rows[q][1])
+            if off < wrong and (best is None or off < best[0]):
+                best = off, q, add
+        if best is None:
+            k += 1
+            continue
+        _, q, add = best
+        new, sure = rows.pop(q)
+        moved = {i: replace(v, shift=v.shift + add) for i, v in new.items()}
+        whole.update(moved)
+        ok.update({i: moved[i] for i in sure})
+    return sorted([r[0] for r in rows], key=lambda g: -len(g))
 
 
 # ---- the answer ------------------------------------------------------------------------------
+def _tile_sizes(rec, lay, views) -> np.ndarray:
+    """How big the 3D model shows a tile in each photo, in the model's own metres."""
+    return np.array([(lay.R @ rec.c2w[v.frame, :3, 3] - lay.lo)[1] / v.height for v in views])
+
+
+def _agreeing(rec, lay, views, most=ODD) -> list[View]:
+    """The photos in which the 3D model shows a tile of about the same size.
+
+    All tiles are equal. A photo in which they look much bigger or smaller than in the others
+    stands at the wrong height in the model, so where it puts the walls is wrong as well."""
+    if not views:
+        return []
+    size = _tile_sizes(rec, lay, views)
+    return [v for v, s in zip(views, size) if abs(s / np.median(size) - 1) < most]
+
+
 def count(rec, lay, tile: float, groups=None) -> dict:
     """Tiles from wall to wall: axis (0 width, 2 length) -> tiles, how sure, and the photos used.
 
     An axis is left out when no unbroken row of photos shows the tiles at both of its walls."""
     out = {}
     for group in rows(rec, lay, tile) if groups is None else groups:
-        good = [v for v in group.values() if v.seen > 0.7 and v.lines >= 3]
+        good = _agreeing(rec, lay, [v for v in group.values() if v.seen > 0.7 and v.lines >= 3])
         stops = {}
         for v in good:
             for side, (at, strips) in ends(rec, lay, v).items():
@@ -447,6 +521,10 @@ def count(rec, lay, tile: float, groups=None) -> dict:
                 place.append(np.average(at, weights=w))
                 spread.append(max(np.ptp(at) / 2, 0.07))     # 0.07 of a tile is about 4 cm
             n = abs(place[1] - place[0])
+            # The count must also give the tile size that the photos show.
+            shown = np.median(_tile_sizes(rec, lay, good))
+            if abs(lay.size[axis] / max(n, 1e-6) / shown - 1) > ODD:
+                continue
             sigma = float(np.hypot(*spread) / n)
             if axis not in out or sigma < out[axis]["sigma"]:
                 out[axis] = {"tiles": float(n), "sigma": sigma,

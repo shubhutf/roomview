@@ -30,6 +30,7 @@ class Reconstruction:
     c2w: np.ndarray               # N,4,4 OpenCV camera-to-world, metres
     scale_samples: np.ndarray = field(default_factory=lambda: np.zeros(0))
     # ^ per-frame metric scale estimates divided by their median (spread = uncertainty)
+    walk: "Reconstruction | None" = None    # the cameras as walked along the video, see refine
 
 
 def _weights(name: str) -> Path:
@@ -88,7 +89,7 @@ def _run(name: str, small: list[np.ndarray]) -> dict:
 
 
 def reconstruct(images: list[np.ndarray], progress=lambda msg, frac: None,
-                follow=None) -> Reconstruction:
+                follow=None, between=None) -> Reconstruction:
     small = [_prepare(im, config.PROCESS_RES) for im in images]
     progress("Working out where the camera was", 0.1)
     out = _run(config.POSE_MODEL, small)
@@ -112,7 +113,8 @@ def reconstruct(images: list[np.ndarray], progress=lambda msg, frac: None,
     rec = Reconstruction(images, depth * scale, conf, K, c2w, ratios / scale)
 
     from .refine import refine                           # it needs this module's classes
-    rec, stretch, report = refine(rec, lambda m, f: progress(m, 0.7 + 0.3 * f), follow)
+    rec, stretch, report = refine(rec, lambda m, f: progress(m, 0.7 + 0.3 * f), follow,
+                                  between)
     print("frame alignment:", {k: round(v, 2) for k, v in report.items()}, flush=True)
     # Frames and zoom changed a little, so ask the same metric estimates again.
     zoom = (rec.K[pick, 0, 0] + rec.K[pick, 1, 1]) / (K[pick, 0, 0] + K[pick, 1, 1])
@@ -120,4 +122,8 @@ def reconstruct(images: list[np.ndarray], progress=lambda msg, frac: None,
     k = float(np.median(ratios))
     c2w = rec.c2w.copy()
     c2w[:, :3, 3] *= k
+    if rec.walk is not None:
+        path = rec.walk.c2w.copy()
+        path[:, :3, 3] *= k
+        rec.walk = replace(rec.walk, depth=rec.walk.depth * k, c2w=path)
     return replace(rec, depth=rec.depth * k, c2w=c2w, scale_samples=ratios / k)

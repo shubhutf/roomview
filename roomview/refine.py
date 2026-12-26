@@ -12,17 +12,23 @@ may only be matched where that path says they can be.
 From different corners of the room the same ceiling border looks too different to recognise. So
 once the walls are roughly known, every photo is laid flat on them and matched again there.
 
+When the phone turns quickly, the network can lose the thread: it once put the photos of a door on
+the wall next to it. The video itself never loses it. Two photos that share nothing both share
+details with the video frames between them, so each photo's step to the next is measured there.
+If the network disagrees with that, its cameras are dropped and the path is walked step by step.
+
 Blank walls have no details to match, so a second pass lines up the flat surfaces: a frame
 that shows a wall a little behind where most frames put it is moved onto it.
 
 The network also guesses the lens, separately across and up, and on an upright phone video the
 two came out 20% apart. Phone pixels are square, so one zoom value is solved for all frames.
 """
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
 import torch
+from scipy.spatial import cKDTree
 
 from .layout import RECESS, SIDES, find_layout, surface
 from .settle import COARSE, PER_PAIR, _ceiling_edges, _grid, _lay_flat, _nearby, _slide
@@ -32,7 +38,7 @@ ROWS = ("i", "j", "ri", "rj", "di", "dj", "f")    # what is known about each mat
 NEXT = 3                   # frames this close in the video count as following each other
 
 
-def refine(rec, progress=lambda msg, frac: None, follow=None):
+def refine(rec, progress=lambda msg, frac: None, follow=None, between=None):
     """Returns a corrected Reconstruction, each frame's depth stretch (log), and a report."""
     f0 = float(np.sqrt(np.median(rec.K[:, 0, 0]) * np.median(rec.K[:, 1, 1])))
     # Depth maps are shrunk by slightly different amounts across and up; square pixels hold
@@ -43,17 +49,37 @@ def refine(rec, progress=lambda msg, frac: None, follow=None):
     images, depth, conf, K, c2w = rec.images, rec.depth, rec.conf, rec.K, rec.c2w
     n = len(images)
     progress("Lining up the frames", 0.0)
-    alike = _Alike([_features(im) for im in images])
+    alike, even, steps = _Alike([_features(im) for im in images]), np.zeros(n), {}
+    if between:
+        steps = _steps_between(between, depth, conf, K)
+        if not _lost_thread(steps, c2w):
+            steps = {}                                   # the network's own cameras will do
+    for again in (True, False) if steps else ():
+        even = _even(steps, n)
+        now = depth * np.exp(even)[:, None, None]
+        c2w = _closed(alike, now, conf, K, _walk(steps, rec, even), steps, even)
+        if again:                                        # a better zoom makes better steps
+            near = _matches(alike, now, conf, K, c2w, lambda m, f: None, NEXT, follow, True)
+            f0 *= float(np.exp(np.clip(_solve(near, c2w, n)[2], -0.25, 0.25)))
+            K = _square(K, f0, squash)
+            rec = replace(rec, K=K)
+            steps = _steps_between(between, depth, conf, K)
+    walked = bool(steps)
+    rec = replace(rec, depth=depth * np.exp(even)[:, None, None], c2w=c2w)
+    depth = rec.depth
+    if walked:                                           # tiles are counted along this path
+        rec = replace(rec, walk=replace(rec))
     near = _matches(alike, depth, conf, K, c2w, lambda m, f: progress(m, 0.2 * f), within=NEXT,
-                    follow=follow)
+                    follow=follow, walked=walked)
     start = None
     if len(near["i"]) >= 20 * n:
         c2w, _, _, start, _ = _solve(near, c2w, n)
     obs = _matches(alike, depth, conf, K, c2w, lambda m, f: progress(m, 0.2 + 0.8 * f),
-                   follow=follow)
-    report = {"matches": len(obs["i"]), "pairs": obs["pairs"], "zoom_before": f0, "zoom": f0}
+                   follow=follow, walked=walked)
+    report = {"steps": len(steps), "matches": len(obs["i"]), "pairs": obs["pairs"],
+              "zoom_before": f0, "zoom": f0}
     if len(obs["i"]) < 20 * n:                           # too little detail to improve on
-        return rec, np.zeros(n), report
+        return rec, even, report
 
     def placed():
         return replace(rec, depth=depth * np.exp(total)[:, None, None], c2w=pose,
@@ -61,7 +87,12 @@ def refine(rec, progress=lambda msg, frac: None, follow=None):
 
     pose, total, g, before, after = _solve(obs, c2w, n)
     out = placed()
-    depth0, base, report["placed_again"], slid = rec.depth, np.zeros(n), 0, set()
+    depth0, base, report["placed_again"], slid = rec.depth, even, 0, set()
+    if walked:                                           # nothing is far off any more, and the
+        report.update(zoom=f0 * float(np.exp(g)),        # steps below could only pull it away
+                      before_px=before if start is None else start, after_px=after,
+                      max_stretch=float(np.abs(total).max()))
+        return out, base + total, report
     for look in (_find_lost, _slide_home):
         found = look(out, alike, _groups(obs, out, n))
         if not found:
@@ -95,6 +126,251 @@ def refine(rec, progress=lambda msg, frac: None, follow=None):
     report.update(zoom=f0 * float(np.exp(g)), before_px=before if start is None else start,
                   after_px=after, max_stretch=float(np.abs(total).max()))
     return out, base + total, report
+
+
+def _steps_between(between, depth, conf, K, least=12):
+    """How the camera moved from each photo to the next, measured through the video frames
+    between them: {i: (4x4 pose of photo i+1 seen from photo i, how sure, how much photo i+1's depth
+    must stretch to match photo i's, as a log or None)}. Both photos' own depth places the frame
+    half way, so nothing here depends on where the network put the cameras."""
+    h, w = depth[0].shape
+    size, out = np.array([w, h]), {}
+
+    def camera(i, track):
+        """Photo i -> the frame half way, and how many details agree."""
+        ray, d = _lift(track[:, :2], depth[i], conf[i], K[i])
+        ok = d > 0
+        if ok.sum() < 12:
+            return None
+        X, uv = (ray * d[:, None])[ok].astype(float), (track[ok, 2:] * size).astype(float)
+        fit, turn, move, hit = cv2.solvePnPRansac(X, uv, K[i], None, iterationsCount=150,
+                                                  reprojectionError=3, flags=cv2.SOLVEPNP_SQPNP)
+        if not fit or hit is None or len(hit) < 12:
+            return None
+        hit = hit[:, 0]
+        turn, move = cv2.solvePnPRefineLM(X[hit], uv[hit], K[i], None, turn, move)
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = cv2.Rodrigues(turn)[0], move[:, 0]
+        return len(hit) * len(hit) / len(X), T, uv[hit], (X[hit] @ T[:3, :3].T + T[:3, 3])[:, 2]
+
+    def ratio(a, b):
+        """Both photos' details seen side by side in the frame half way are equally far off."""
+        gap, k = cKDTree(b[2]).query(a[2], distance_upper_bound=0.02 * h)
+        ok = np.isfinite(gap)
+        if ok.sum() < 12:
+            return None
+        q = np.log(a[3][ok] / b[3][k[ok]])
+        mid = np.median(q)
+        return float(mid) if np.median(np.abs(q - mid)) < 0.08 else None
+
+    for i, ways in enumerate(between[:len(depth) - 1]):
+        found = []
+        for there, back in ways:
+            a = camera(i, there)
+            b = a and camera(i + 1, back)
+            if b:
+                q, T = ratio(a, b), b[1].copy()
+                T[:3, 3] *= np.exp(q or 0)
+                found.append((min(a[0], b[0]), np.linalg.inv(a[1]) @ T, q))
+        if any(f[2] is not None for f in found):
+            found = [f for f in found if f[2] is not None]
+        found = sorted(found, key=lambda f: -f[0])[:5]
+        if not found or found[0][0] < least:
+            continue
+        # Several frames half way tell the same step; the middle one of the best few is safest.
+        T = np.array([f[1] for f in found])
+        apart = [sum(_angle(a, b) / 0.1 + np.linalg.norm(a[:3, 3] - b[:3, 3]) / 0.2 for b in T)
+                 for a in T]
+        k = int(np.argmin(apart))
+        out[i] = T[k], min(1.0, found[0][0] / 60), found[k][2]
+    return out
+
+
+def _angle(A, B):
+    return np.arccos(np.clip((np.trace(A[:3, :3].T @ B[:3, :3]) - 1) / 2, -1, 1))
+
+
+def _even(steps, n):
+    """One depth stretch (log) per photo that makes neighbours agree on how far things are."""
+    H, g = np.eye(n) / 0.2 ** 2, np.zeros(n)
+    for i, (_, sure, q) in steps.items():
+        if q is not None:
+            w = sure / 0.04 ** 2
+            H[i:i + 2, i:i + 2] += w * np.array([[1, -1], [-1, 1]])
+            g[i:i + 2] += w * q * np.array([-1, 1])
+    return np.linalg.solve(H, g)
+
+
+@dataclass
+class _Shape:
+    """Just what `surface` needs."""
+    depth: np.ndarray
+    conf: np.ndarray
+    K: np.ndarray
+    c2w: np.ndarray
+
+
+def _lost_thread(steps, c2w, off=0.5):
+    """Whether the network's cameras turn quite differently from what the video shows."""
+    return any(sure > 0.9 and _angle(np.linalg.inv(c2w[i]) @ c2w[i + 1], T) > off
+               for i, (T, sure, _) in steps.items())
+
+
+def _walk(steps, rec, stretch):
+    """Cameras that follow the measured steps through the room, without the network's guess.
+
+    Small errors of 47 steps would add up to a bent path. But walls, floor and ceiling stand at
+    right angles, and nearly every photo shows two of them. So after each step the photo is
+    turned the last few degrees until its own surfaces face along the room's axes, and no error
+    is carried on to the next photo."""
+    n = len(rec.depth)
+    still = replace(rec, c2w=np.tile(np.eye(4), (n, 1, 1)))
+    faces = []
+    for i in range(n):
+        _, N, ok = surface(still, i)
+        faces.append(N[2::4, 2::4][ok[2::4, 2::4]])
+    first = [_axes(N, np.random.default_rng(i)) for i, N in enumerate(faces)]
+    k = int(np.argmax([score for score, _ in first]))
+    if first[k][1] is None:
+        return rec.c2w
+    move = [steps[i][0] if i in steps else np.linalg.inv(rec.c2w[i]) @ rec.c2w[i + 1]
+            for i in range(n - 1)]
+    R = [None] * n
+    R[k] = _squared(faces[k], first[k][1])
+    for i in range(k, n - 1):
+        R[i + 1] = _squared(faces[i + 1], R[i] @ move[i][:3, :3])
+    for i in range(k, 0, -1):
+        R[i - 1] = _squared(faces[i - 1], R[i] @ move[i - 1][:3, :3].T)
+    pose = np.tile(np.eye(4), (n, 1, 1))
+    pose[:, :3, :3] = R
+    for i in range(n - 1):
+        pose[i + 1, :3, 3] = pose[i, :3, 3] + R[i] @ move[i][:3, 3] * np.exp(stretch[i])
+    return pose
+
+
+def _closed(alike, depth, conf, K, c2w, steps, stretch, least=15):
+    """Moves the cameras of a walked path so that things seen again later are in one place.
+
+    A walk around a room ends where it began, but by then small errors have added up to a metre
+    or more. The directions are right, so what two photos share tells how far apart they were
+    taken: every shared detail must ask for the same shift. And all photos stand in one box: each
+    tells how far it is from the ceiling and the walls it sees. Steps, shifts and distances are
+    then met together as well as possible, and what fits none of the rest is ignored. The floor
+    has no say: from a single photo it cannot be told from the top of a bed."""
+    n = len(depth)
+    lifted = [_lift(uv, depth[i], conf[i], K[i]) for i, (uv, _) in enumerate(alike.feats)]
+    I, J, D, W = [], [], [], []
+    for i, (T, sure, _) in steps.items():
+        d = c2w[i, :3, :3] @ T[:3, 3] * np.exp(stretch[i])
+        I, J, D, W = I + [i], J + [i + 1], D + [d], W + [sure / (0.05 + 0.1 * np.linalg.norm(d))]
+    for i in range(n):
+        for j in range(i + 2, n):
+            if c2w[i, :3, 2] @ c2w[j, :3, 2] < 0.2:
+                continue
+            ri, di, rj, dj = alike(i, j, lifted)
+            ok = (di > 0) & (dj > 0)
+            if ok.sum() < least:
+                continue
+            far = np.maximum(di, dj)[ok]
+            shift = ((ri * di[:, None])[ok] @ c2w[i, :3, :3].T
+                     - (rj * dj[:, None])[ok] @ c2w[j, :3, :3].T)
+            same = np.linalg.norm(shift[:, None] - shift[None], axis=2) < 0.08 + 0.06 * far
+            lead = same[same.sum(1).argmax()]
+            if lead.sum() < max(least, 0.4 * len(shift)):
+                continue
+            I, J, D = I + [i], J + [j], D + [np.median(shift[lead], 0)]
+            W.append(min(1.0, lead.sum() / 40) / 0.12)
+    I, J, D, W = np.array(I), np.array(J), np.array(D), np.array(W)
+    up = -c2w[:, :3, 1].mean(0)                          # people hold phones upright
+    axis = int(np.abs(up).argmax())
+    floor = 2 * axis + int(up[axis] < 0)
+    sides = [x for x in _sides(depth, conf, K, c2w) if x[1] != floor]
+    out = c2w.copy()
+    for axis in range(3):                                # the axes do not need each other
+        A = np.zeros((len(I) + len(sides), n + 6))
+        d, w0 = np.append(D[:, axis], np.zeros(len(sides))), np.append(W, np.zeros(len(sides)))
+        A[np.arange(len(I)), I], A[np.arange(len(I)), J] = -1, 1
+        for q, (i, side, away, share) in enumerate(sides, len(I)):
+            if side // 2 == axis:                        # the wall is `away` from the camera
+                A[q, n + side], A[q, i] = 1, -1
+                d[q], w0[q] = away, min(1.0, share / 0.1) / (0.06 + 0.04 * abs(away))
+        w = np.ones(len(d))
+        for round_ in range(60):
+            B = A * (w0 * np.sqrt(w))[:, None]
+            x = np.linalg.solve(B.T @ B + 1e-6 * np.eye(n + 6), B.T @ (d * w0 * np.sqrt(w)))
+            off = np.abs(A @ x - d) * w0
+            # First what does not fit counts less, in the end not at all.
+            w = 1 / np.maximum(off, 0.3) if round_ < 30 else 1 / (1 + (off / 2.5) ** 2) ** 2
+        out[:, axis, 3] = x[:n]
+    return out
+
+
+def _sides(depth, conf, K, c2w, least=0.03):
+    """The outermost surface each photo shows on each side of the room, for cameras that are
+    already square to it: rows of (photo, side, distance along the axis, share of the photo)."""
+    still = c2w.copy()
+    still[:, :3, 3] = 0
+    now, out = _Shape(depth, conf, K, still), []
+    for i in range(len(depth)):
+        P, N, ok = surface(now, i)
+        P, N = P[ok], N[ok]
+        for side in range(6):
+            axis, sign = side // 2, 1 - 2 * (side % 2)
+            at = P[N[:, axis] * sign > 0.95, axis]
+            at = at[at * sign < 0]                       # it faces the camera
+            if len(at) < least * depth[i].size:
+                continue
+            bins = np.arange(at.min() - 0.1, at.max() + 0.15, 0.05)
+            hist = np.convolve(np.histogram(at, bins)[0], np.ones(3), "same")
+            good = np.where(hist > max(least * depth[i].size, 0.3 * hist.max()))[0]
+            if not len(good):
+                continue
+            k = good[0] if sign > 0 else good[-1]
+            step = -1 if sign < 0 else 1                 # from the outside in, to the first peak
+            while 0 <= k + step < len(hist) and hist[k + step] > hist[k]:
+                k += step
+            near = at[np.abs(at - (bins[k] + bins[k + 1]) / 2) < 0.08]
+            out.append((i, side, float(np.median(near)), len(near) / depth[i].size))
+    return out
+
+
+def _axes(N, rng):
+    """Three directions at right angles that most surfaces of one photo face: (score, turn)."""
+    best = 0.0, None
+    if len(N) < 100:
+        return best
+    for _ in range(300):
+        a, b = N[rng.integers(len(N), size=2)]
+        b = b - a * (a @ b)
+        if np.linalg.norm(b) < 0.8:
+            continue
+        b /= np.linalg.norm(b)
+        R = np.stack([a, b, np.cross(a, b)])
+        q = np.abs(N @ R.T)
+        c = np.bincount(q.argmax(1)[q.max(1) > 0.99], minlength=3) / len(N)
+        if np.sqrt(c).sum() > best[0]:
+            best = float(np.sqrt(c).sum()), R
+    return best
+
+
+def _squared(N, guess):
+    """Turns a photo until its surfaces face along the room's axes, starting from a guess."""
+    R = guess
+    if len(N) < 100:
+        return R
+    for limit in (35, 25, 18, 12, 10, 8, 8, 8):
+        q = N @ R.T
+        k = np.abs(q).argmax(1)
+        lead = q[np.arange(len(q)), k]
+        on = np.abs(lead) > np.cos(np.radians(limit))
+        if on.mean() < 0.12:                             # hardly a flat surface in view
+            return guess
+        count = np.bincount(k[on], minlength=3)
+        w = 1 / np.sqrt(count[k[on]])                    # a big wall must not drown a small one
+        M = (np.eye(3)[k[on]] * (np.sign(lead[on]) * w)[:, None]).T @ N[on] / w.sum()
+        U, _, Vt = np.linalg.svd(M + 0.03 * guess)
+        R = U @ np.diag([1, 1, np.linalg.det(U @ Vt)]) @ Vt
+    return R
 
 
 def _groups(obs, now, n, near_px=8):
@@ -329,7 +605,7 @@ def _lift(uv, depth, conf, K):
     return ray, d
 
 
-def _matches(alike, depth, conf, K, c2w, progress, within=None, follow=None):
+def _matches(alike, depth, conf, K, c2w, progress, within=None, follow=None, walked=False):
     n = len(alike.feats)
     rows = {k: [] for k in ROWS}
     pairs = 0
@@ -351,7 +627,7 @@ def _matches(alike, depth, conf, K, c2w, progress, within=None, follow=None):
         if len(ri) < 12:
             continue
         keep = _rigid_inliers(ri * di[:, None], rj * dj[:, None], c2w[i], c2w[j],
-                              within is not None)
+                              within is not None, walked)
         if keep.sum() < 12:
             continue
         sel = np.where(keep)[0]
@@ -397,10 +673,11 @@ class _Alike:
         return a, idx[a, 0].numpy()
 
 
-def _rigid_inliers(X, Y, Ti, Tj, following=False, tries=300):
+def _rigid_inliers(X, Y, Ti, Tj, following=False, walked=False, tries=300):
     """Matches that one rigid move (with a small stretch) explains, near the current guess.
     Between frames that follow each other a small step is always possible too, because the
-    network sometimes puts a single camera metres away from its neighbours."""
+    network sometimes puts a single camera metres away from its neighbours. After a walk along the
+    video the guess is good, and a match half a tile off is a match with the wrong tile."""
     rng = np.random.default_rng(0)
     reach = np.maximum(0.06, 0.05 * np.minimum(X[:, 2], Y[:, 2]))
     guess = np.linalg.inv(Tj) @ Ti
@@ -414,7 +691,9 @@ def _rigid_inliers(X, Y, Ti, Tj, following=False, tries=300):
         # Repeating wallpaper and tiles give perfect but wrong matches; stay near the guess.
         turn = np.degrees(np.arccos(np.clip((np.trace(R @ guess[:3, :3].T) - 1) / 2, -1, 1)))
         step = np.linalg.norm(t - guess[:3, 3])
-        if following:
+        if walked:
+            step, turn = step * 3, turn * 1.5
+        elif following:
             step = min(step, np.linalg.norm(t))
         if turn > (45 if following else 25) or not 0.75 < c < 1.33 or step > 1.0:
             continue

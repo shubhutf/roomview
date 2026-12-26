@@ -29,7 +29,8 @@ def analyse(video, job: Path, say=lambda msg, frac=None: None) -> RoomTools:
     frames = extract_frames(video, config.MAX_FRAMES)
     from .reconstruct import reconstruct              # imports torch, so only when needed
     rec = reconstruct([f.image for f in frames], lambda m, f: say(m, 0.05 + 0.5 * f),
-                      follow=[f.follow for f in frames])
+                      follow=[f.follow for f in frames],
+                      between=[f.between for f in frames])
     say("Finding the walls, floor and ceiling", 0.56)
     room = RoomTools(rec, find_layout(rec))
     room.height_fix = (room.lay.chosen["ceiling"], height_fix(rec, room.lay))

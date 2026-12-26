@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from .config import M_TO_FT
-from .layout import SIDES, Layout
+from .layout import SIDES, Layout, find_layout
 from .mesh import _fans, room_cameras
 from .reconstruct import Reconstruction
 from .repair import Repairs, seen_through
@@ -281,7 +281,17 @@ class RoomTools:
         size = tile_cm / 100
         if getattr(self, "_rows", (None,))[0] != tile_cm:
             self._rows = tile_cm, tiles.rows(self.rec, self.lay, size)
+            # The path walked along the video keeps rows of tiles together better than the
+            # cameras after the fine alignment, which only wants pictures to match.
+            walk, self._walk = getattr(self.rec, "walk", None), None
+            if walk is not None:
+                lay = find_layout(walk)
+                self._walk = dict(self.lay.chosen), walk, lay, tiles.rows(walk, lay, size)
         got = tiles.count(self.rec, self.lay, size, self._rows[1])
+        if self._walk and self._walk[0] == self.lay.chosen:      # it knows no other walls
+            for axis, n in tiles.count(self._walk[1], self._walk[2], size, self._walk[3]).items():
+                if axis not in got or n["sigma"] < got[axis]["sigma"]:
+                    got[axis] = n
         self.found.references = [r for r in self.found.references if r.source != "tiles"]
         self.tile_cm, out = tile_cm, {}
         for axis, name in ((0, "width"), (2, "length")):

@@ -3,6 +3,7 @@ import cv2
 import numpy as np
 import pytest
 
+from roomview import tiles
 from roomview.config import M_TO_FT
 from roomview.layout import find_layout
 from roomview.mesh import room_cameras
@@ -112,11 +113,43 @@ def test_moving_a_wall_keeps_the_taped_size(room):
         room.lay.candidates[side].pop()
 
 
-def test_no_row_of_tiles_means_no_answer():
+def test_rows_that_share_no_tile_are_joined_by_where_the_cameras_stood():
     room = tiled_room(rows=False)
     out = room.count_tiles(TILE * 100)
-    assert "not counted" in out["width"] and "not counted" in out["length"]
-    assert not room.found.references
+    assert out["width"]["tiles"] == pytest.approx(W / TILE, abs=0.15)
+    assert "not counted" in out["length"]                # nothing shows the floor at both ends
+
+
+def test_a_cupboard_before_the_wall_is_not_the_wall():
+    room = tiled_room()
+    side = "left"
+    wall = room.lay.candidates[side][room.lay.chosen[side]]
+    front = type(wall)(**{**vars(wall), "offset": wall.offset + 0.55})
+    room.lay.candidates[side].append(front)
+    assert tiles._fronts(room.lay, side) == [wall.offset, front.offset]
+    out = room.count_tiles(TILE * 100)                   # the floor still reaches the wall here
+    assert out["width"]["tiles"] == pytest.approx(W / TILE, abs=0.12)
+
+
+def test_a_photo_at_the_wrong_height_does_not_count(room):
+    room.count_tiles(TILE * 100)
+    group = max(room._rows[1], key=len)
+    views = [v for v in group.values() if v.seen > 0.7 and v.lines >= 3]
+    odd = tiles.replace(views[0], height=views[0].height * 0.8)      # sees tiles 25% too big
+    kept = tiles._agreeing(room.rec, room.lay, [odd] + views[1:])
+    assert len(views) > 3 and [v.frame for v in kept] == [v.frame for v in views[1:]]
+
+
+def test_a_count_that_does_not_fit_the_tiles_in_the_photos_is_dropped(room, monkeypatch):
+    room.count_tiles(TILE * 100)
+    real = tiles.ends
+
+    def short(rec, lay, v):                              # the left wall seen a whole tile too early
+        return {s: (at + (s == "left"), n) for s, (at, n) in real(rec, lay, v).items()}
+
+    assert 0 in tiles.count(room.rec, room.lay, TILE, room._rows[1])
+    monkeypatch.setattr(tiles, "ends", short)
+    assert 0 not in tiles.count(room.rec, room.lay, TILE, room._rows[1])
 
 
 def test_a_silly_tile_size_is_refused(room):

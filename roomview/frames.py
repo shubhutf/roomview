@@ -20,6 +20,10 @@ class Frame:
     # Details followed through the video to the next chosen frame: x, y here and x, y there,
     # as fractions of the picture. They tie frames together where a wall is almost blank.
     follow: np.ndarray = field(default_factory=lambda: np.zeros((0, 4), np.float32))
+    # The same towards video frames half way to the next chosen one: details of this frame and
+    # details of the next one, each as x, y there and x, y in the frame between them. When the
+    # phone turns too far for the two to share anything, both still share it with that frame.
+    between: list = field(default_factory=list)
 
 
 def _shrink(img: np.ndarray, long_side: int) -> np.ndarray:
@@ -92,6 +96,7 @@ def extract_frames(video: str | Path, max_frames: int = 0, scan_fps: float = 8.0
                                                 cv2.COLOR_BGR2RGB), turn)
                     if trail and out:
                         out[-1].follow = trail.result()
+                        out[-1].between = _halfway(trail)
                     out.append(Frame(i / fps, float(sharp[wanted[i]]), rgb))
                     trail = _Trail(grey)
         i += 1
@@ -102,15 +107,16 @@ def extract_frames(video: str | Path, max_frames: int = 0, scan_fps: float = 8.0
 class _Trail:
     """Follows small details of one picture through the video."""
 
-    def __init__(self, grey):
+    def __init__(self, grey, ready=False):
         self.clahe = cv2.createCLAHE(3.0, (8, 8))        # brings out tile joints and plaster
-        self.last = self.clahe.apply(grey)
+        self.last = grey if ready else self.clahe.apply(grey)
         pts = cv2.goodFeaturesToTrack(self.last, 1200, 0.003, 7)
         self.start = np.zeros((0, 2), np.float32) if pts is None else pts.reshape(-1, 2)
         self.now = self.start.copy()
+        self.seen, self.path = [self.last], [self.result()]
 
-    def to(self, grey):
-        grey = self.clahe.apply(grey)
+    def to(self, grey, ready=False):
+        grey = grey if ready else self.clahe.apply(grey)
         if len(self.now):
             look = dict(winSize=(21, 21), maxLevel=3)
             there, a, _ = cv2.calcOpticalFlowPyrLK(self.last, grey, self.now[:, None], None, **look)
@@ -122,10 +128,28 @@ class _Trail:
             ok &= ((there > 8) & (there < [w - 8, h - 8])).all(1)
             self.start, self.now = self.start[ok], there[ok]
         self.last = grey
+        self.seen.append(grey)
+        self.path.append(self.result())
 
     def result(self) -> np.ndarray:
         h, w = self.last.shape
         return np.concatenate([self.start / [w, h], self.now / [w, h]], 1).astype(np.float32)
+
+
+def _halfway(there: _Trail, most=12) -> list:
+    """Follows the details of the next frame back towards this one, and keeps the video frames
+    where both sets of details are still in view."""
+    back = _Trail(there.seen[-1], ready=True)
+    for grey in there.seen[-2::-1]:
+        back.to(grey, ready=True)
+        if len(back.now) < 15:
+            break
+    n = len(there.seen)
+    both = [k for k in range(n) if n - 1 - k < len(back.path)
+            and min(len(there.path[k]), len(back.path[n - 1 - k])) >= 15]
+    if len(both) > most:
+        both = [both[k] for k in np.linspace(0, len(both) - 1, most).round().astype(int)]
+    return [(there.path[k], back.path[n - 1 - k]) for k in both]
 
 
 def _motion(a: np.ndarray, b: np.ndarray) -> float:

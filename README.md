@@ -62,10 +62,10 @@ python -m roomview run room.mp4 --depth 12.5      # writes data/room/room.html
 
 No tape? Two other things work, and both are optional boxes on the upload page:
 
-- **Floor tiles.** Type the size of one square tile with its gap. Film the floor while walking along one row, wall to wall, both ways across the room. The app counts the tiles, cut pieces included. If it cannot see both walls in one row, it says so and changes nothing.
+- **Floor tiles.** Type the size of one square tile with its gap. Film the floor while walking along one row, wall to wall, both ways across the room. The app counts the tiles, cut pieces included. If it cannot see both walls, or the count does not fit the size of the tiles in the photos, it says so and changes nothing.
 - **A thing of known size**, like a book standing against a wall. Film it with that wall in view from floor to ceiling. Claude points at it, and the code works out the ceiling height. This one needs the API key.
 
-Tested on one real room so far: width 0% and length 1.2% off the tape with tiles, height 1% off with a book (points placed by hand, not yet by Claude). The tape sizes were known by then, so this is not a blind test; more in [DECISIONS.md](DECISIONS.md), section 14.
+Tested on four videos of one real room, without Claude: width and length came within 3% of the tape every time, and the height 4 to 7% too tall, because tiles cannot measure height. The tape sizes were known while this was built, so this is not a blind test; more in [DECISIONS.md](DECISIONS.md), section 14.
 
 ## What the renter gets
 
@@ -114,7 +114,7 @@ When the room is built, Claude gets photos and the model side by side and orders
 ## How accurate it is
 
 - **A second real bedroom, measured blind:** the estimate was written down before anyone gave a tape number. Width 0.8% too big, length 1.5% and height 2.3% too small, where the app claimed "within about 7%". A later version, which places the ceiling photos better, makes the walls 3 to 4% too short and the height right. So expect up to about 4%, not 1%.
-- **The first real bedroom:** without a tape, width and length came within 1%, and the height 4% too tall. The first try was 5 to 9% too big, and the method was corrected after seeing that tape, so this one is not a blind test.
+- **The first real bedroom:** four videos, no tape typed in and no Claude. Width and length came within 3%, the height 4 to 7% too tall. The method was corrected after seeing that tape, so this one is not a blind test. The finished room linked above is a different case: it uses the tape sizes and some repairs picked by hand, so a plain run looks rougher and gives slightly different sizes.
 - **Six laser-scanned test rooms:** proportions within 1% in five, within 2.3% in the other. The size itself, before Claude or a tape corrects it, is 2 to 15% too small.
 - **Not done yet:** a run of the Claude agent with a real API key. In the tests above the known-size objects were picked outside the app, and so were the repairs in the finished room.
 
