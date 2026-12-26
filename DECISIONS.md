@@ -132,13 +132,20 @@ To keep it fair, the app built the room from the new video with no sizes given, 
 - **It caught a wrong input.** The book's width was first given as 19.7 cm. Claude reported that this did not match the 25 cm height and that the cover looked about 18.7 cm wide. Measured again, it was 18.7. The width row was worked out again after that, so it is not blind.
 - **It was too sure of itself.** It stated +/-3 cm for the walls and was 5 and 6.5 cm off. The tile spacing is also "about 60.5", not measured with a tape.
 - **The height is not a tile count.** The tiles served as the ruler for the photos of the wall.
-- **Not in the app yet.** The app can only mark tiles inside one photo, so this was done outside it. It is also one room with an easy, clear floor.
+- **It was done outside the app**, and it is one room with an easy, clear floor.
 
-**Decision:** build tile counting into the app next, and ask for a second known object, because two known sizes can expose a wrong one.
+**Decision:** build both into the app, as optional boxes on the upload page.
+
+**Now built.** The code counts the tiles by itself, without Claude. For the book, Claude points at it and at the wall, and the code works out the height. On the same video the app now gives 364.9 x 368.4 x 316.1 cm (0%, -1.2%, +1.0%). What that does not prove:
+
+- **It is not a blind test.** The tape sizes were known while this was built. The blind numbers are the ones in the table.
+- **Claude has not placed the book points yet.** They were placed by hand, because there was no API key. The book's two edges gave 324 and 309 cm, and 316 is their average, so the height can be about 3% off.
+- **It needs a full row.** Four older videos never show one row of tiles from wall to wall. There the app says it could not count, and changes nothing.
+- **Square tiles only.**
 
 ## What I would do next
 
 1. Film 10 real flats with a tape measure alongside, to replace test scans with real phone videos, and compare the app with plain Claude on each.
 2. Tell the person filming what is missing ("you did not show the ceiling") while they are still in the room.
 3. Handle L-shaped rooms and join several rooms into a flat.
-4. Count floor tiles from wall to wall in the app itself (section 14), and test it on rooms where furniture hides part of the row.
+4. Test the tile count and the known object (section 14) on more rooms, with the tape sizes kept secret, and on rooms where furniture hides part of the row.

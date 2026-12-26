@@ -65,7 +65,7 @@ No tape? Two other things work, and both are optional boxes on the upload page:
 - **Floor tiles.** Type the size of one square tile with its gap. Film the floor while walking along one row, wall to wall, both ways across the room. The app counts the tiles, cut pieces included. If it cannot see both walls in one row, it says so and changes nothing.
 - **A thing of known size**, like a book standing against a wall. Film it with that wall in view from floor to ceiling. Claude points at it, and the code works out the ceiling height. This one needs the API key.
 
-Tested on one real room so far: width 0% and length 1.2% off the tape with tiles, height 1% off with a book (points placed by hand, not yet by Claude).
+Tested on one real room so far: width 0% and length 1.2% off the tape with tiles, height 1% off with a book (points placed by hand, not yet by Claude). The tape sizes were known by then, so this is not a blind test; more in [DECISIONS.md](DECISIONS.md), section 14.
 
 ## What the renter gets
 
