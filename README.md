@@ -4,6 +4,8 @@ Upload one video of a room. Get a link where anyone can look around the room in 
 
 It is built for someone in Delhi choosing a room in Bangalore: they should be able to rule a room in or out from their phone, and travel once, only to confirm.
 
+**See a finished room: [open the demo](https://claude.ai/artifact/92uEsQJCF9asJ3nhjycD2V).** It is a real bedroom, built from one phone video. Give it a few seconds to load, then swipe to look around and tap a white ring to walk. Its size comes from a tape measure; what the app gets without one is under [How accurate it is](#how-accurate-it-is).
+
 ## Run it
 
 You need Python 3.10 to 3.14 and about 5 GB of free disk. No graphics card is needed. On a Mac: an M-series chip and macOS 14 or newer.
